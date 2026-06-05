@@ -1,0 +1,11 @@
+# Python 缓存
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# 运行产物
+logs/*.log
+
+# 系统
+Thumbs.db
+.DS_Store

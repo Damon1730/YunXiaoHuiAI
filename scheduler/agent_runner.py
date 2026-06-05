@@ -1,0 +1,126 @@
+"""Agent 调用层：subprocess 拉起 claude / codex / hermes，含硬超时 + 进程树清理。
+
+依据（V0.2 冻结协议）：
+- A10.3 硬超时：subprocess timeout 默认 600s 可配；超时杀进程 -> error=timeout。
+- C2.2：非零退出码必须被当作失败（error=nonzero_exit），由 engine 转人工。
+- E8.6 + A 方案：双 review 统一用 `codex exec -C <dir>`，让 Codex 自写 VERDICT，
+  调度器捕获 stdout 落盘（不再用 codex review --uncommitted）。
+- E8.7 + F2：Hermes tester review 命令写在 config.yaml，必须用 `-p tester`
+  （`-z` 单次模式不读 tester_profile，会跑错 profile，已实测）。
+
+落盘责任（E8.5）：
+- claude -p（build/fix）：Agent 自写产物文件，engine 检查。
+- codex exec / hermes 审查 / 设计：engine 捕获 stdout 写入当前 round 产物。
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+from scheduler.config import Config
+from scheduler.logger import get_logger
+
+log = get_logger()
+
+
+@dataclass
+class AgentResult:
+    ok: bool
+    returncode: Optional[int]
+    stdout: str
+    stderr: str
+    timed_out: bool
+    error: Optional[str] = None      # 失败原因：timeout / launch_error / nonzero_exit ...
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """杀掉进程及其子进程。Windows 用 taskkill /T，POSIX 用 kill。"""
+    try:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+            )
+        else:
+            proc.kill()
+    except Exception as e:  # 兜底，杀进程失败不应再抛
+        log.warning("杀进程失败 pid=%s: %s", proc.pid, e)
+
+
+def _run(cmd: list[str], cwd: Optional[Path], timeout_sec: int) -> AgentResult:
+    """统一的子进程执行：捕获输出、硬超时、超时杀进程树。"""
+    log.info("调用命令: %s (cwd=%s, timeout=%ss)", " ".join(cmd), cwd, timeout_sec)
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except (FileNotFoundError, OSError) as e:
+        log.error("命令启动失败: %s", e)
+        return AgentResult(False, None, "", str(e), False, error="launch_error")
+
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        log.error("命令超时 (%ss)，杀进程树 pid=%s", timeout_sec, proc.pid)
+        _kill_tree(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=10)
+        except Exception:
+            stdout, stderr = "", ""
+        return AgentResult(False, None, stdout, stderr, True, error="timeout")
+
+    rc = proc.returncode
+    ok = rc == 0
+    if not ok:
+        log.warning("命令退出码非零: rc=%s", rc)
+    return AgentResult(
+        ok, rc, stdout, stderr, False, error=None if ok else "nonzero_exit"
+    )
+
+
+def _fill_template(template: list[str], prompt: str) -> list[str]:
+    """把命令模板里的 {prompt} 占位符替换成实际 prompt（E8.7 配置化命令）。"""
+    return [part.replace("{prompt}", prompt) for part in template]
+
+
+# ── 三方调用入口 ────────────────────────────────────────
+def run_claude(prompt: str, cfg: Config, cwd: Optional[Path] = None) -> AgentResult:
+    """claude -p "<prompt>" [extra_args]  非交互一次性执行（build / fix，自写产物）。"""
+    cmd = [cfg.agent_exec("claude"), "-p", prompt, *cfg.agent_extra_args("claude")]
+    return _run(cmd, cwd, cfg.agent_timeout("claude"))
+
+
+def run_codex_exec(prompt: str, cfg: Config, project_path: Path) -> AgentResult:
+    """codex exec -C <项目目录> "<prompt>"  非交互执行。
+
+    V0.2 用于 review（A 方案：git/非 git 统一）与设计稿。stdout 由 engine 落盘。
+    """
+    cmd = [cfg.agent_exec("codex"), "exec", "-C", str(project_path), prompt]
+    return _run(cmd, project_path, cfg.agent_timeout("codex"))
+
+
+def run_hermes_review(prompt: str, cfg: Config, cwd: Optional[Path] = None) -> AgentResult:
+    """按 config 的 review_command 调 Hermes tester（F2：必须 -p tester）。
+
+    缺省回退到 ["hermes", "-p", "tester", "-z", "{prompt}"]。stdout 由 engine 落盘。
+    """
+    template = cfg.get(
+        "agents.hermes.review_command",
+        ["hermes", "-p", "tester", "-z", "{prompt}"],
+    )
+    # 模板首元素若是裸 "hermes"，替换成配置的真实可执行路径
+    template = list(template)
+    if template and template[0] == "hermes":
+        template[0] = cfg.agent_exec("hermes")
+    cmd = _fill_template(template, prompt)
+    return _run(cmd, cwd, cfg.agent_timeout("hermes"))
