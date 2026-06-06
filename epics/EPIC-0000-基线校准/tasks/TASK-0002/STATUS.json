@@ -1,0 +1,46 @@
+{
+  "task_id": "TASK-0002",
+  "epic_id": "EPIC-0000",
+  "project_path": "E:/AI项目/调度器校准_git任务",
+  "state": "archived",
+  "assignee": null,
+  "next_action": null,
+  "input_files": [
+    "TASK.md",
+    "PLAN.md"
+  ],
+  "output_files": [
+    "DEV_LOG.md"
+  ],
+  "requires_human": false,
+  "max_fix_rounds": 2,
+  "current_fix_round": 0,
+  "locked_by": null,
+  "updated_at": "2026-06-06T20:12:14",
+  "version": 1,
+  "error": null,
+  "is_git_repo": true,
+  "need_design": false,
+  "reviewers": [
+    "codex",
+    "hermes"
+  ],
+  "design_round": 0,
+  "review_round": 1,
+  "fix_round": 0,
+  "review_history": [
+    {
+      "round": 1,
+      "codex": "pass",
+      "hermes": "pass"
+    }
+  ],
+  "pending_question": null,
+  "last_qa": {
+    "question": "文件地址在哪儿？",
+    "answer": "根据事实源，本次改动只涉及一个文件，地址如下：\n\n**`E:/AI项目/调度器校准_git任务/README.md`**\n\n依据：\n- TASK.md 范围：「只修改 `README.md` 一个文件」。\n- DEV_LOG.md「修改文件」一节明确写的就是 `E:/AI项目/调度器校准_git任务/README.md`，新增了 `## 用途` 节。\n- 两份 review（Codex / Hermes）核查的也都是这同一个文件，`git diff --name-only HEAD~1 HEAD` 仅显示 `README.md`。\n\n补充几个可能对您有用的相关地址：\n- 项目（git 仓库）根目录：`E:/AI项目/调度器校准_git任务`\n- 本次提交：`6e6b035`（提交信息「新增 README 用途说明，记录 EPIC-0000 校准链路」），位于基线提交 `13164af` 之上。\n- 新增内容位置：README.md 首段之后，第 5 行为标题 `## 用途`，第 7、8 行为两条要点（依据 Hermes review 的行号核对）。\n\n如果您想核对的是「实际磁盘上文件是否存在、内容是否如描述」，我这次是答疑模式不改动文件，可由您直接打开上面这个路径查看。",
+    "assignee": "claude",
+    "ok": true,
+    "answered_at": "2026-06-06 20:08:37"
+  }
+}

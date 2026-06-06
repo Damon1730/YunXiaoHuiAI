@@ -143,6 +143,29 @@ def build_prompt(
     )
 
 
+def build_qa_prompt(task: TaskRef, status: dict, question: str) -> str:
+    """构造「答疑模式」prompt（提问旁路）：让 Agent 只回答、绝不改动。
+
+    与状态推进正交：不算 build/fix，只读事实源回答许先生在人工节点的疑问。
+    事实源按当前 state 选取——design_acceptance 用设计相关上下文（design 动作），
+    其余（need_acceptance / 异常刹车等）用开发审查上下文（fix_review_findings，
+    覆盖 TASK/PLAN/DESIGN/DEV_LOG + 当前 review 报告 + 人工意见），让答疑能引用最全事实。
+    """
+    template = _load_template("prompt_qa.md")
+    gather_action = "design" if status.get("state") == "design_acceptance" else "fix_review_findings"
+    inputs = _gather_inputs(gather_action, task, status)
+    is_git = "是 git 仓库（可只读审查未提交改动）" if status.get("is_git_repo") else "非 git 仓库（直接读文件核实，不要执行 git 命令）"
+    return template.format(
+        task_id=task.task_id,
+        task_key=task.task_key,
+        state=status.get("state", ""),
+        project_path=status.get("project_path", ""),
+        is_git_hint=is_git,
+        question=question.strip() or "（许先生未填写具体问题，请概述当前产物是否满足验收标准）",
+        input_files=inputs,
+    )
+
+
 # 模板缺失时的内置兜底（保证链路不因缺模板中断；正式模板在 templates/ 下）
 _FALLBACK_TEMPLATE = """你是云小绘调度器调用的 Agent。严格遵守以下协作铁律：
 

@@ -57,6 +57,20 @@ class Config:
         return int(self.get("orchestrator.max_fix_rounds_default", 2))
 
     @property
+    def auto_retry_attempts(self) -> int:
+        """自动态(build/fix/review/design)遇暂时性失败时的总尝试次数(含首次)。
+
+        C 改进：gate_missing_file / 超时 / 非零退出等暂时性失败，先自动重试，
+        仅尝试都失败才转人工，免去无意义的人工“点继续”。<=1 即关闭重试。
+        """
+        return max(int(self.get("orchestrator.auto_retry_attempts", 2)), 1)
+
+    @property
+    def auto_retry_backoff_sec(self) -> float:
+        """两次自动重试之间的退避秒数（线性 attempt 倍数）。"""
+        return float(self.get("orchestrator.auto_retry_backoff_sec", 3))
+
+    @property
     def console_host(self) -> str:
         return str(self.get("console.host", "127.0.0.1"))
 
@@ -83,6 +97,27 @@ class Config:
     @property
     def log_level(self) -> str:
         return str(self.get("logging.level", "INFO")).upper()
+
+    @property
+    def archive_sync_enabled(self) -> bool:
+        """B：Epic 归档后是否自动拉起 Claude 同步个人 RAG。"""
+        return bool(self.get("archive_sync.enabled", True))
+
+    @property
+    def archive_sync_timeout(self) -> int:
+        return int(self.get("archive_sync.timeout_sec", 1200))
+
+    @property
+    def archive_sync_extra_args(self) -> list[str]:
+        """归档同步专属的 claude 参数；缺省回退到 agents.claude.extra_args。
+
+        归档只是「读 SUMMARY + 写档案库 Markdown + 同步 RAG」，不需要 opus 级推理，
+        可在 config 用更轻的模型（如 sonnet/haiku）显著缩短耗时。不配则沿用默认。
+        """
+        override = self.get("archive_sync.extra_args", None)
+        if override is not None:
+            return list(override)
+        return self.agent_extra_args("claude")
 
     @property
     def log_dir(self) -> Path:

@@ -51,13 +51,25 @@ def _kill_tree(proc: subprocess.Popen) -> None:
         log.warning("杀进程失败 pid=%s: %s", proc.pid, e)
 
 
-def _run(cmd: list[str], cwd: Optional[Path], timeout_sec: int) -> AgentResult:
-    """统一的子进程执行：捕获输出、硬超时、超时杀进程树。"""
-    log.info("调用命令: %s (cwd=%s, timeout=%ss)", " ".join(cmd), cwd, timeout_sec)
+def _run(
+    cmd: list[str],
+    cwd: Optional[Path],
+    timeout_sec: int,
+    stdin_input: Optional[str] = None,
+) -> AgentResult:
+    """统一的子进程执行：捕获输出、硬超时、超时杀进程树。
+
+    stdin_input：若提供，则经管道喂给子进程的标准输入（utf-8 编码）。
+    用于 Windows 下规避 `.cmd` 经 cmd.exe 传中文命令行参数被截断的问题
+    （见会议纪要附录 U：claude.cmd -p "<中文>" 会坏，改 stdin 喂即解）。
+    """
+    log.info("调用命令: %s (cwd=%s, timeout=%ss, stdin=%s)",
+             " ".join(cmd), cwd, timeout_sec, "是" if stdin_input is not None else "否")
     try:
         proc = subprocess.Popen(
             cmd,
             cwd=str(cwd) if cwd else None,
+            stdin=subprocess.PIPE if stdin_input is not None else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -69,7 +81,7 @@ def _run(cmd: list[str], cwd: Optional[Path], timeout_sec: int) -> AgentResult:
         return AgentResult(False, None, "", str(e), False, error="launch_error")
 
     try:
-        stdout, stderr = proc.communicate(timeout=timeout_sec)
+        stdout, stderr = proc.communicate(input=stdin_input, timeout=timeout_sec)
     except subprocess.TimeoutExpired:
         log.error("命令超时 (%ss)，杀进程树 pid=%s", timeout_sec, proc.pid)
         _kill_tree(proc)
@@ -95,17 +107,30 @@ def _fill_template(template: list[str], prompt: str) -> list[str]:
 
 # ── 三方调用入口 ────────────────────────────────────────
 def run_claude(prompt: str, cfg: Config, cwd: Optional[Path] = None) -> AgentResult:
-    """claude -p "<prompt>" [extra_args]  非交互一次性执行（build / fix，自写产物）。"""
-    cmd = [cfg.agent_exec("claude"), "-p", prompt, *cfg.agent_extra_args("claude")]
-    return _run(cmd, cwd, cfg.agent_timeout("claude"))
+    """claude -p [extra_args]  非交互一次性执行（build / fix，自写产物）。
+
+    prompt 经 stdin 管道喂入，不当命令行参数传。
+    原因（会议纪要附录 U / U8 / V）：Windows 下 claude 入口是 .cmd，Python 调它必经
+    cmd.exe，中文命令行参数在这一层会被截断/破坏，导致 Claude 收不到完整任务正文。
+    改走 stdin（_run 的 stdin_input）完全绕开命令行参数，中文无损。Codex/Hermes
+    走原生 .exe，不受影响，故只改这一条。回归测试钉死此契约，防回退。
+    """
+    cmd = [cfg.agent_exec("claude"), "-p", *cfg.agent_extra_args("claude")]
+    return _run(cmd, cwd, cfg.agent_timeout("claude"), stdin_input=prompt)
 
 
 def run_codex_exec(prompt: str, cfg: Config, project_path: Path) -> AgentResult:
-    """codex exec -C <项目目录> "<prompt>"  非交互执行。
+    """codex exec --skip-git-repo-check -C <项目目录> "<prompt>"  非交互执行。
 
     V0.2 用于 review（A 方案：git/非 git 统一）与设计稿。stdout 由 engine 落盘。
+
+    --skip-git-repo-check（会议纪要附录 X）：`codex exec` 默认要求工作目录是
+    git 受信目录，否则 rc=1 拒绝运行。非 git 目录（如桌面任务）会双审第一步即撞墙。
+    无条件加此标志：非 git 目录解阻塞，git 目录里它是无操作（已实测 rc=0 无害），
+    故不按 is_git 分支、统一加，少一处易错判的条件。回归测试钉死此契约。
     """
-    cmd = [cfg.agent_exec("codex"), "exec", "-C", str(project_path), prompt]
+    cmd = [cfg.agent_exec("codex"), "exec", "--skip-git-repo-check",
+           "-C", str(project_path), prompt]
     return _run(cmd, project_path, cfg.agent_timeout("codex"))
 
 

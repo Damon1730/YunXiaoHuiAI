@@ -1,9 +1,38 @@
 {
+  "task_id": "",
   "epic_id": "EPIC-0000",
-  "state": "epic_new",
-  "progress": {},
-  "total_tasks": 0,
-  "archived_tasks": 0,
-  "updated_at": "",
-  "version": 1
+  "project_path": "",
+  "state": "epic_done",
+  "assignee": null,
+  "next_action": null,
+  "input_files": [],
+  "output_files": [],
+  "requires_human": false,
+  "max_fix_rounds": 2,
+  "current_fix_round": 0,
+  "locked_by": null,
+  "updated_at": "2026-06-06T20:54:36",
+  "version": 1,
+  "error": null,
+  "is_git_repo": false,
+  "need_design": false,
+  "reviewers": [
+    "codex",
+    "hermes"
+  ],
+  "design_round": 0,
+  "review_round": 0,
+  "fix_round": 0,
+  "review_history": [],
+  "pending_question": null,
+  "last_qa": null,
+  "rag_sync_state": null,
+  "rag_synced_at": "2026-06-06T20:16:51",
+  "rag_sync_error": null,
+  "progress": {
+    "archived": 2
+  },
+  "total_tasks": 2,
+  "archived_tasks": 2,
+  "rag_sync_detail": "归档完成。EPIC-0000 这个大任务的收口结论已经按 skill 的路由落盘并同步到 RAG。\n\n改动的文件（全部在个人档案库 `AnythingLLM_RAG_资料包`）：\n\n- **`08_项目_云小绘调度器.md`** — 新增「EPIC-0000 基线校准完成收口」小节（主落盘）。记录两条子任务全 archived、双审一次通过、修复轮次 0、调度器 V0.2 全链路真跑通过验收，并诚实标注 fix 返修回环本轮未被真实触发这条边界。\n- **`05_项目地图与检索关键词.md`** — 新增 EPIC-0000 完成的中英文查询模板。\n- **`06_RAG检索别名_Aliases.md`** — AI Toolchain 段补充 `EPIC-0000 done`、`skip-git-repo-check`、`dual review one-pass` 等英文别名。\n- **`99_导入记录.md`** — 记录本次同步全过程与验证结果。\n\nAnythingLLM RAG 同步：动态探测确认后端在 `127.0.0.1:3001`（与 env 一致），增量摘要 `yunx"
 }

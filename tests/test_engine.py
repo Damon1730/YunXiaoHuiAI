@@ -15,8 +15,16 @@ from scheduler import state_machine as sm
 from scheduler.agent_runner import AgentResult
 
 
-def _cfg():
-    return Config.load(CONFIG_PATH)
+def _cfg(auto_retry_attempts: int = 1, auto_retry_backoff_sec: float = 0):
+    """测试默认关闭自动重试（attempts=1），让失败用例一次即转人工、跑得快。
+
+    需要验证“重试后转人工 / 重试后成功”的用例显式传 attempts>1 + backoff=0。
+    """
+    cfg = Config.load(CONFIG_PATH)
+    cfg._data.setdefault("orchestrator", {})
+    cfg._data["orchestrator"]["auto_retry_attempts"] = auto_retry_attempts
+    cfg._data["orchestrator"]["auto_retry_backoff_sec"] = auto_retry_backoff_sec
+    return cfg
 
 
 @pytest.fixture
@@ -403,3 +411,147 @@ def test_summary_includes_figma_design_link(epics):
     text = repository.find_epic("EPIC-0000").summary_path.read_text(encoding="utf-8")
     assert figma_url in text, "SUMMARY 未包含设计 Figma 链接"
 
+
+
+# ── C：自动态暂时性失败自动重试，减少无意义人工 ──────────────
+def test_build_retries_then_succeeds(epics, monkeypatch):
+    """build 第一次没产出 DEV_LOG（gate 失败），重试第二次产出合格 -> 自动推进，不转人工。"""
+    tdir = _make_task(epics, state="ready_to_build")
+    calls = {"n": 0}
+
+    def fake_claude(prompt, cfg, cwd=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return AgentResult(True, 0, "", "", False)  # 没写产物，gate 会失败
+        (Path(cwd) / "DEV_LOG.md").write_text(
+            "## 修改文件\nx\n## 自测结果\nok\n## 未完成风险\n无\n<!-- DONE: build_done -->\n",
+            encoding="utf-8",
+        )
+        return AgentResult(True, 0, "done", "", False)
+
+    monkeypatch.setattr(engine.agent_runner, "run_claude", fake_claude)
+    task = repository.all_tasks()[0]
+    engine.process_task(task, _cfg(auto_retry_attempts=2))
+    st = task.read_status()
+    assert calls["n"] == 2, "应重试一次"
+    assert st["state"] == "build_done"
+    assert st["requires_human"] is False
+    assert st["error"] is None
+
+
+def test_build_retries_exhausted_then_halts(epics, monkeypatch):
+    """build 连续非零退出，重试用尽 -> 转人工，error 沿用失败码。"""
+    _make_task(epics, state="ready_to_build")
+    calls = {"n": 0}
+
+    def fake_claude_fail(prompt, cfg, cwd=None):
+        calls["n"] += 1
+        return AgentResult(False, 1, "", "boom", False, error="nonzero_exit")
+
+    monkeypatch.setattr(engine.agent_runner, "run_claude", fake_claude_fail)
+    task = repository.all_tasks()[0]
+    engine.process_task(task, _cfg(auto_retry_attempts=3))
+    st = task.read_status()
+    assert calls["n"] == 3, "应尝试满 attempts 次"
+    assert st["requires_human"] is True
+    assert st["error"] == "nonzero_exit"
+    assert st["state"] == "ready_to_build"
+
+
+def test_reviewers_invalid_not_retried(epics, monkeypatch):
+    """逻辑错（reviewers 非法）不该被重试：一次即转人工，不浪费 Agent 调用。"""
+    _make_task(epics, state="need_review", reviewers=["codex"])
+    _guard_runners(monkeypatch)
+    task = repository.all_tasks()[0]
+    engine.process_task(task, _cfg(auto_retry_attempts=3))
+    st = task.read_status()
+    assert st["requires_human"] is True
+    assert st["error"] == "reviewers_invalid"
+
+
+# ── 提问旁路（与状态正交，人工节点答疑）────────────────────
+def test_ask_writes_pending_question_no_state_change(epics):
+    """提问只挂 pending_question，不改 state、不动 fix_round。"""
+    _make_task(epics, state="need_acceptance", requires_human=True, fix_round=0)
+    st = actions.apply_action("EPIC-0000", "TASK-0001", "ask", note="第3条怎么实现的？")
+    assert st["state"] == "need_acceptance"     # state 不动
+    assert st["requires_human"] is True          # 仍挂起
+    assert st["fix_round"] == 0                   # 不算返修
+    assert st["pending_question"]["text"] == "第3条怎么实现的？"
+
+
+def test_ask_rejected_when_not_human_node(epics):
+    """非人工节点不能提问。"""
+    _make_task(epics, state="ready_to_build", requires_human=False)
+    with pytest.raises(actions.ActionError):
+        actions.apply_action("EPIC-0000", "TASK-0001", "ask", note="问题")
+
+
+def test_ask_empty_question_rejected(epics):
+    _make_task(epics, state="need_acceptance", requires_human=True)
+    with pytest.raises(actions.ActionError):
+        actions.apply_action("EPIC-0000", "TASK-0001", "ask", note="   ")
+
+
+def test_engine_answers_pending_question_and_clears(epics, monkeypatch):
+    """引擎答疑：调 claude 只读作答，写 QA_LOG，清标记，state/requires_human 不变。"""
+    tdir = _make_task(epics, state="need_acceptance", requires_human=True,
+                      pending_question={"text": "第3条满足吗？", "asked_at": "2026-06-06 10:00:00"})
+
+    def fake_claude(prompt, cfg, cwd=None):
+        assert "答疑" in prompt or "只回答" in prompt  # 用的是 QA 模板
+        return AgentResult(True, 0, "第3条满足：DEV_LOG 已列出两条要点。", "", False)
+
+    monkeypatch.setattr(engine.agent_runner, "run_claude", fake_claude)
+    task = repository.all_tasks()[0]
+    changed = engine.process_task(task, _cfg())
+    st = task.read_status()
+    assert changed is True
+    assert st["pending_question"] is None          # 已清
+    assert st["state"] == "need_acceptance"         # state 不动
+    assert st["requires_human"] is True             # 仍挂起等验收
+    assert st["last_qa"]["ok"] is True
+    assert "第3条满足" in st["last_qa"]["answer"]
+    qa_log = (tdir / "QA_LOG.md").read_text(encoding="utf-8")
+    assert "第3条满足吗？" in qa_log and "claude" in qa_log
+
+
+def test_engine_qa_failure_does_not_halt(epics, monkeypatch):
+    """答疑失败（非零退出）不转人工：把失败原因当答案写回，仍挂起原状态。"""
+    tdir = _make_task(epics, state="need_acceptance", requires_human=True, error=None,
+                      pending_question={"text": "为啥超时？", "asked_at": "2026-06-06 10:00:00"})
+
+    def fake_claude_fail(prompt, cfg, cwd=None):
+        return AgentResult(False, 1, "", "boom", False, error="nonzero_exit")
+
+    monkeypatch.setattr(engine.agent_runner, "run_claude", fake_claude_fail)
+    task = repository.all_tasks()[0]
+    engine.process_task(task, _cfg())
+    st = task.read_status()
+    assert st["pending_question"] is None           # 仍清掉，不卡死
+    assert st["requires_human"] is True              # 不因答疑失败改动刹车语义
+    assert st["state"] == "need_acceptance"
+    assert st["error"] is None                       # 答疑失败不污染 error 字段
+    assert st["last_qa"]["ok"] is False
+
+
+def test_engine_qa_design_node_uses_codex(epics, monkeypatch):
+    """design_acceptance 的提问由 codex 答（设计者）。"""
+    _make_task(epics, state="design_acceptance", requires_human=True, design_round=1,
+               pending_question={"text": "配色依据？", "asked_at": "2026-06-06 10:00:00"})
+    used = {"codex": False, "claude": False}
+
+    def fake_codex(prompt, cfg, project_path):
+        used["codex"] = True
+        return AgentResult(True, 0, "配色取自品牌色板。", "", False)
+
+    def fake_claude(prompt, cfg, cwd=None):
+        used["claude"] = True
+        return AgentResult(True, 0, "x", "", False)
+
+    monkeypatch.setattr(engine.agent_runner, "run_codex_exec", fake_codex)
+    monkeypatch.setattr(engine.agent_runner, "run_claude", fake_claude)
+    task = repository.all_tasks()[0]
+    engine.process_task(task, _cfg())
+    assert used["codex"] is True and used["claude"] is False
+    assert task.read_status()["last_qa"]["assignee"] == "codex"

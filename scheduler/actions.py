@@ -6,6 +6,7 @@ V0.2 按钮集合：
 - 设计通过   design_accept  : design_acceptance -> ready_to_build
 - 设计打回   design_reject  : design_acceptance -> need_design（写 DESIGN_FEEDBACK，design_round+1）
 - 暂停任务   pause          : requires_human=True
+- 提问       ask(带问题)     : 挂 pending_question（不改 state，由 engine 答疑旁路处理）
 - 继续任务   resume         : requires_human=False（只松刹车、不跳状态，重跑当前态）
 - 归档任务   archive        : accepted -> archived
 
@@ -100,6 +101,19 @@ def apply_action(epic_id: str, task_id: str, action: str, note: str = "") -> dic
 
     if action == "pause":
         return status_store.update_status(task.status_path, requires_human=True)
+
+    if action == "ask":
+        # 提问旁路（与状态正交）：仅人工节点可问。不改 state、不动 fix_round，
+        # 只挂 pending_question 标记，由 engine 答疑旁路让对应 Agent「只答不改」。
+        if not status.get("requires_human"):
+            raise ActionError(f"仅人工节点可提问，当前任务未挂起等人工（state={state}）")
+        q = note.strip()
+        if not q:
+            raise ActionError("提问内容为空，请在输入框填写你的问题")
+        return status_store.update_status(
+            task.status_path,
+            pending_question={"text": q, "asked_at": f"{datetime.now():%Y-%m-%d %H:%M:%S}"},
+        )
 
     if action == "resume":
         # E8.11：继续不跳状态，只松刹车清 error，重跑当前 state 对应动作。

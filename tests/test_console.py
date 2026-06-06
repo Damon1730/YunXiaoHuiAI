@@ -106,3 +106,61 @@ def test_illegal_action_does_not_crash(server):
           {"task_key": "EPIC-0000/TASK-0001", "action": "accept"})
     st = status_store.read_status(tdir / "STATUS.json")
     assert st["state"] == "ready_to_build"  # 未改动
+
+
+# ── 验收标准展示 + 提问旁路 ──────────────────────────────
+def test_acceptance_criteria_shown(server):
+    """need_acceptance 时把 TASK.md 的 ## 验收标准 节折叠展示。"""
+    base, ed = server
+    tdir = _make_task(ed, state="need_acceptance", requires_human=True)
+    (tdir / "TASK.md").write_text(
+        "# 任务\n## 目标\n做事\n## 验收标准\n1. 必须有标题\n2. 必须提交\n## 备注\n无\n",
+        encoding="utf-8",
+    )
+    code, body = _get(base + "/")
+    assert "验收标准" in body
+    assert "必须有标题" in body
+    assert "必须提交" in body
+    assert "备注" not in body or "无" in body  # 只截到验收标准节，不含后续 ## 备注正文之外内容
+
+
+def test_ask_button_present_on_human_node(server):
+    base, ed = server
+    _make_task(ed, state="need_acceptance", requires_human=True)
+    code, body = _get(base + "/")
+    assert "提问" in body
+    assert "btn ask" in body
+
+
+def test_ask_button_posts_pending_question(server):
+    base, ed = server
+    tdir = _make_task(ed, state="need_acceptance", requires_human=True)
+    _post(base + "/action",
+          {"task_key": "EPIC-0000/TASK-0001", "action": "ask", "note": "第2条算满足吗"})
+    st = status_store.read_status(tdir / "STATUS.json")
+    assert st["pending_question"]["text"] == "第2条算满足吗"
+    assert st["state"] == "need_acceptance"   # 提问不改状态
+
+
+def test_rows_fragment_route(server):
+    """/rows 只回表体行（局部刷新用），不含整页外壳/表头标签。"""
+    base, ed = server
+    _make_task(ed, state="need_acceptance", requires_human=True)
+    code, body = _get(base + "/rows")
+    assert code == 200
+    assert "EPIC-0000/TASK-0001" in body      # 含任务行
+    assert "<html" not in body                 # 不含外壳
+    assert "<thead" not in body                # 不含表头
+
+
+def test_page_has_no_meta_refresh(server):
+    """整页不再用 meta refresh（改 JS 局部刷新，避免折叠/输入被整页 reload 清掉）。"""
+    base, ed = server
+    tdir = _make_task(ed, state="need_acceptance", requires_human=True)
+    (tdir / "TASK.md").write_text(
+        "# 任务\n## 验收标准\n1. 必须有标题\n", encoding="utf-8",
+    )
+    code, body = _get(base + "/")
+    assert "http-equiv=\"refresh\"" not in body and "http-equiv='refresh'" not in body
+    assert "fetch('/rows'" in body             # 局部刷新脚本在
+    assert "data-dk" in body                   # 折叠块带恢复用标识

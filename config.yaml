@@ -7,6 +7,8 @@ orchestrator:
   poll_interval_sec: 3          # 内部轮询间隔（秒）
   single_task_serial: true      # 单任务串行（MVP 不做并发）
   max_fix_rounds_default: 2     # 默认自动返修轮数上限，超限转人工
+  auto_retry_attempts: 2        # C：自动态暂时性失败(超时/非零退出/产物缺失)自动重试总次数(含首次)，<=1 关闭
+  auto_retry_backoff_sec: 3     # 两次自动重试之间退避秒数（按 attempt 线性放大）
 
 # ── 本地 HTML 控制台 ────────────────────────────────────
 console:
@@ -24,7 +26,7 @@ agents:
   codex:
     # V0.2：review/设计统一用 codex exec -C <dir> "<prompt>"，Codex 自写 VERDICT，
     # 调度器捕获 stdout 落盘（A 方案，不再用 codex review --uncommitted）。
-    exec: "C:/Users/Administrator.BF-202407291654/AppData/Local/OpenAI/Codex/bin/716dda49c14d31a0/codex.exe"
+    exec: "C:/Users/Administrator.BF-202407291654/AppData/Local/OpenAI/Codex/bin/fb2111b91430cb17/codex.exe"
     timeout_sec: 600
   hermes:
     # F2 实测修正：tester review 必须用 -p tester（-z 单次模式不读 tester_profile）。
@@ -37,6 +39,19 @@ agents:
 # V0.2：仅探测是否 git 仓库以决定 prompt 措辞；禁止对非 git 任务自动 git init。
 git:
   exec: "git"
+
+# ── B：Epic 归档后自动同步个人 RAG（damon-personal-archive-sync）──────
+# 当一个 Epic 全部子任务 archived 且已生成 SUMMARY.md 后，调度器(无人值守)
+# subprocess 拉起 claude.cmd 执行归档 skill，把 SUMMARY 同步进个人档案库 + RAG。
+# 幂等：EPIC_STATUS.json 记 rag_synced_at，同步过不再重复；失败记 rag_sync_error，
+# 不自动重发(避免循环里乱拉 claude)，可在控制台“继续”或下轮手动触发。
+archive_sync:
+  enabled: true
+  timeout_sec: 1200             # 归档 skill 涉及四层写入 + RAG，给足时间
+  # 复用 agents.claude.exec 作为可执行入口；这里只放归档专属的指令模板开关。
+  # 归档专属模型：归档只是读 SUMMARY + 写档案库 Markdown + 同步 RAG，不需要 opus
+  # 级推理。改用更轻的模型可把耗时从 4~5 分钟显著压缩。不配则沿用 agents.claude.extra_args。
+  # extra_args: ["--dangerously-skip-permissions", "--model", "claude-sonnet-4-6"]
 
 # ── 完成闸门（A10.2 + A12.2 章节校验 + E8.8 VERDICT）──────
 gate:

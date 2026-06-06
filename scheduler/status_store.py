@@ -46,6 +46,16 @@ DEFAULT_STATUS: dict[str, Any] = {
     # ── 留痕：每轮 review 的 verdict（供 SUMMARY / 控制台展示）──
     # 形如 [{"round": 1, "codex": "reject", "hermes": "pass"}, ...]
     "review_history": [],
+    # ── 提问旁路（与状态正交，人工节点答疑）──────────────
+    # pending_question: {"text":..,"asked_at":..} 待答；引擎答完置 None。
+    # last_qa: 最近一次问答留痕，供控制台直接展示。
+    "pending_question": None,
+    "last_qa": None,
+    # ── B：Epic 归档后个人 RAG 同步状态（仅 EPIC_STATUS.json 用，task 上恒 None）──
+    # rag_sync_state: None/未触发 · syncing/后台同步中 · done/已同步 · error/失败
+    "rag_sync_state": None,
+    "rag_synced_at": None,
+    "rag_sync_error": None,
 }
 
 

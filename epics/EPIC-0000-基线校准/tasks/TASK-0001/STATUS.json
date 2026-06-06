@@ -1,0 +1,40 @@
+{
+  "task_id": "TASK-0001",
+  "epic_id": "EPIC-0000",
+  "project_path": "C:/Users/Administrator.BF-202407291654/Desktop/调度器校准_桌面任务",
+  "state": "archived",
+  "assignee": null,
+  "next_action": null,
+  "input_files": [
+    "TASK.md",
+    "PLAN.md"
+  ],
+  "output_files": [
+    "DEV_LOG.md"
+  ],
+  "requires_human": false,
+  "max_fix_rounds": 2,
+  "current_fix_round": 0,
+  "locked_by": null,
+  "updated_at": "2026-06-06T20:12:11",
+  "version": 1,
+  "error": null,
+  "is_git_repo": false,
+  "need_design": false,
+  "reviewers": [
+    "codex",
+    "hermes"
+  ],
+  "design_round": 0,
+  "review_round": 1,
+  "fix_round": 0,
+  "review_history": [
+    {
+      "round": 1,
+      "codex": "pass",
+      "hermes": "pass"
+    }
+  ],
+  "pending_question": null,
+  "last_qa": null
+}

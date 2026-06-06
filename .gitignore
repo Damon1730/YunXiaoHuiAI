@@ -9,3 +9,7 @@ logs/*.log
 # 系统
 Thumbs.db
 .DS_Store
+
+# 第三方设计/UI 技能包（Leonxlnx/taste-skill，与调度器项目无关，仅碰巧落在此目录）
+.agents/
+skills-lock.json

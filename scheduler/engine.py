@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+import time
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -22,9 +24,23 @@ from scheduler import state_machine as sm
 from scheduler import status_store, agent_runner
 from scheduler.gate import check_product, parse_verdict
 from scheduler.repository import TaskRef, all_tasks
-from scheduler.prompts import build_prompt
+from scheduler.prompts import build_prompt, build_qa_prompt
 
 log = get_logger()
+
+
+class RetryableFailure(Exception):
+    """自动态里的暂时性失败（超时 / 非零退出 / 产物缺失 / VERDICT 异常）。
+
+    C 改进：这类失败往往一次重跑就好（Agent 偶发没写文件、抖动、单次跑飞），
+    不该立刻惊动许先生。由 _run_agent_state 的重试循环捕获、按 attempts 重跑，
+    仅全部尝试都失败才转人工。逻辑错（reviewers 非法 / 返修超限）不走此路径。
+    """
+
+    def __init__(self, error: str, detail: str):
+        super().__init__(f"{error}: {detail}")
+        self.error = error
+        self.detail = detail
 
 
 def _halt_human(task: TaskRef, status: dict, error: Optional[str], detail: str) -> dict:
@@ -35,6 +51,70 @@ def _halt_human(task: TaskRef, status: dict, error: Optional[str], detail: str) 
         requires_human=True,
         error=error,
         next_action="await_human",
+    )
+
+
+def _qa_assignee(state: str) -> str:
+    """答疑由谁来：设计审核问设计者 codex，其余（验收/异常刹车）问开发者 claude。"""
+    return "codex" if state == "design_acceptance" else "claude"
+
+
+def _append_qa_log(task: TaskRef, question: dict, answer: str, assignee: str, ok: bool) -> None:
+    """把一轮问答 append 到任务根 QA_LOG.md（人工节点答疑留痕，供控制台展示）。"""
+    log_path = task.product_path("QA_LOG.md")
+    header = "" if log_path.exists() else "# 答疑记录（人工节点提问旁路）\n"
+    status_tag = "已答复" if ok else "答疑失败"
+    block = (
+        f"\n## {question.get('asked_at', '')} · {assignee} · {status_tag}\n\n"
+        f"**许先生问：** {question.get('text', '')}\n\n"
+        f"**{assignee} 答：**\n\n{answer}\n"
+    )
+    with log_path.open("a", encoding="utf-8") as f:
+        if header:
+            f.write(header)
+        f.write(block)
+
+
+def _answer_question(task: TaskRef, status: dict, cfg: Config) -> None:
+    """提问旁路（与状态正交）：让对应 Agent 只读事实源回答许先生的疑问，绝不改产物。
+
+    - state 原地不动、不算返修轮：这是答疑，不是推进。
+    - 答完清 pending_question，答案 append 到 QA_LOG.md。
+    - 答疑失败（超时/启动失败/非零退出）不转人工——本就在人工节点，把失败原因
+      当答案写回，许先生可再问一次或直接拍板，不该因答疑失败把流程拖坏。
+    """
+    question = status.get("pending_question") or {}
+    state = status.get("state", "")
+    assignee = _qa_assignee(state)
+    project_path = Path(status["project_path"]) if status.get("project_path") else task.dir
+    log.info("[%s] 答疑旁路：%s 回答人工提问（state=%s，不改状态）", task.task_key, assignee, state)
+
+    prompt = build_qa_prompt(task, status, question.get("text", ""))
+    if assignee == "codex":
+        result = agent_runner.run_codex_exec(prompt, cfg, project_path)
+    else:
+        result = agent_runner.run_claude(prompt, cfg, cwd=project_path)
+
+    if result.timed_out:
+        ok, answer = False, "（答疑超时被强杀，未能给出回答。可重新提问，或直接据现有产物判断。）"
+    elif not result.ok:
+        detail = (result.stderr or result.stdout or "")[:400]
+        ok, answer = False, f"（答疑失败：rc={result.returncode}。{detail}）"
+    else:
+        ok, answer = True, (result.stdout or "").strip() or "（Agent 未输出内容。）"
+
+    _append_qa_log(task, question, answer, assignee, ok)
+    # 清待答标记，保留 last_answer 供控制台直接展示最近一次答复；state/requires_human 不变
+    status_store.update_status(
+        task.status_path,
+        pending_question=None,
+        last_qa={
+            "question": question.get("text", ""),
+            "answer": answer,
+            "assignee": assignee,
+            "ok": ok,
+            "answered_at": f"{datetime.now():%Y-%m-%d %H:%M:%S}",
+        },
     )
 
 
@@ -69,6 +149,11 @@ def process_task(task: TaskRef, cfg: Config) -> bool:
 
     # 人工刹车中 / 终态：不动
     if status.get("requires_human"):
+        # 提问旁路（与状态正交）：人工节点挂起期间若有待答问题，先答疑再继续挂起。
+        # 只读事实源回答、绝不改产物，答完清标记，state 原地不动。
+        if status.get("pending_question"):
+            _answer_question(task, status, cfg)
+            return True  # 发生了变化（写了 QA_LOG / 清了标记），值得再轮询
         return False
     if sm.is_terminal(state):
         return False
@@ -96,23 +181,61 @@ def process_task(task: TaskRef, cfg: Config) -> bool:
     return _run_agent_state(task, status, routing, cfg)
 
 
-def _check_agent_result(task: TaskRef, status: dict, result) -> Optional[dict]:
-    """超时 / 启动失败 / 非零退出统一转人工（E8.11 + C2.2）。
+def _check_agent_result(task: TaskRef, status: dict, result) -> None:
+    """超时 / 启动失败 / 非零退出统一抛 RetryableFailure（E8.11 + C2.2）。
 
-    返回非 None（更新后的 status）表示已转人工，调用方应中止并返回 True。
+    C 改进：以前直接 _halt_human 转人工；现改为抛 RetryableFailure，由
+    _run_agent_state 的重试循环决定重跑还是（尝试用尽后）转人工。语义不变：
+    最终仍是这些 error 码转人工，只是中间多了自动重试。
     """
     if result.timed_out:
-        return _halt_human(task, status, "timeout", "Agent 执行超时被杀")
+        raise RetryableFailure("timeout", "Agent 执行超时被杀")
     if result.error == "launch_error":
-        return _halt_human(task, status, "launch_error", result.stderr[:500])
+        raise RetryableFailure("launch_error", result.stderr[:500])
     if not result.ok:  # C2.2：非零退出码不得被旧产物蒙混推进
         detail = (result.stderr or result.stdout or "")[:500]
-        return _halt_human(task, status, "nonzero_exit", f"rc={result.returncode} {detail}")
-    return None
+        raise RetryableFailure("nonzero_exit", f"rc={result.returncode} {detail}")
+
+
+def _gate_or_raise(product: Path, cfg: Config, expected_state: str) -> None:
+    """闸门校验失败抛 RetryableFailure（产物缺失/章节缺/DONE 标记不符等）。"""
+    gate = check_product(product, cfg, expected_state=expected_state)
+    if not gate.passed:
+        raise RetryableFailure(gate.error, gate.detail)
 
 
 def _run_agent_state(task: TaskRef, status: dict, routing, cfg: Config) -> bool:
-    """分态执行需要调用 Agent 的自动态。"""
+    """分态执行需要调用 Agent 的自动态，带暂时性失败自动重试（C 改进）。
+
+    重试循环只包裹 RetryableFailure（超时/非零退出/产物缺失/VERDICT 异常）：
+    尝试用尽前重跑同一动作（带退避），全部失败才 _halt_human 转人工。
+    逻辑错（reviewers 非法/返修超限/未知 reviewer）由各 _do_* 内部直接
+    _halt_human，不抛 RetryableFailure，故不被重试。
+    """
+    attempts = cfg.auto_retry_attempts
+    last: Optional[RetryableFailure] = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return _dispatch_agent_state(task, status, routing, cfg)
+        except RetryableFailure as e:
+            last = e
+            if attempt < attempts:
+                backoff = cfg.auto_retry_backoff_sec * attempt
+                log.warning("[%s] 自动态失败(%s) 第 %d/%d 次，%.1fs 后重试: %s",
+                            task.task_key, e.error, attempt, attempts, backoff, e.detail)
+                if backoff > 0:
+                    time.sleep(backoff)
+                status = task.read_status()  # 重读，拿最新落盘状态
+            else:
+                log.warning("[%s] 自动态失败(%s) 已重试 %d 次仍失败 -> 转人工",
+                            task.task_key, e.error, attempts)
+    # 尝试用尽：转人工（error 码与详情沿用最后一次失败，语义不变）
+    _halt_human(task, status, last.error, f"(自动重试{attempts}次仍失败) {last.detail}")
+    return True
+
+
+def _dispatch_agent_state(task: TaskRef, status: dict, routing, cfg: Config) -> bool:
+    """单次分态执行（不含重试）。失败抛 RetryableFailure 或内部直接转人工。"""
     if routing.next_action == "design":
         return _do_design(task, status, routing, cfg)
     if routing.next_action == "build":
@@ -133,13 +256,9 @@ def _do_build(task: TaskRef, status: dict, routing, cfg: Config) -> bool:
 
     prompt = build_prompt(routing.next_action, task, status, product_path=product)
     result = agent_runner.run_claude(prompt, cfg, cwd=project_path)
-    if _check_agent_result(task, status, result) is not None:
-        return True
+    _check_agent_result(task, status, result)  # 失败抛 RetryableFailure
 
-    gate = check_product(product, cfg, expected_state=routing.success_state)
-    if not gate.passed:
-        _halt_human(task, status, gate.error, gate.detail)
-        return True
+    _gate_or_raise(product, cfg, routing.success_state)
     _advance(task, status, routing.success_state)
     return True
 
@@ -153,14 +272,10 @@ def _do_design(task: TaskRef, status: dict, routing, cfg: Config) -> bool:
 
     prompt = build_prompt(routing.next_action, task, status)
     result = agent_runner.run_codex_exec(prompt, cfg, project_path)
-    if _check_agent_result(task, status, result) is not None:
-        return True
+    _check_agent_result(task, status, result)  # 失败抛 RetryableFailure
 
     _write_product(product, result.stdout)  # E8.5 调度器落盘
-    gate = check_product(product, cfg, expected_state=routing.success_state)
-    if not gate.passed:
-        _halt_human(task, status, gate.error, gate.detail)
-        return True
+    _gate_or_raise(product, cfg, routing.success_state)
     _advance(task, status, routing.success_state, design_round=round_n)
     return True
 
@@ -183,13 +298,9 @@ def _do_fix(task: TaskRef, status: dict, routing, cfg: Config) -> bool:
     product.parent.mkdir(parents=True, exist_ok=True)  # 轮次目录先建好，Claude 直接落盘
     prompt = build_prompt(routing.next_action, task, status, product_path=product)
     result = agent_runner.run_claude(prompt, cfg, cwd=project_path)
-    if _check_agent_result(task, status, result) is not None:
-        return True
+    _check_agent_result(task, status, result)  # 失败抛 RetryableFailure
 
-    gate = check_product(product, cfg, expected_state=routing.success_state)
-    if not gate.passed:
-        _halt_human(task, status, gate.error, gate.detail)
-        return True
+    _gate_or_raise(product, cfg, routing.success_state)
     # 兼容旧字段 current_fix_round
     _advance(task, status, routing.success_state, current_fix_round=fix_round)
     return True
@@ -235,14 +346,13 @@ def _do_review(task: TaskRef, status: dict, routing, cfg: Config) -> bool:
             result = runner(prompt, cfg, project_path)
         else:
             result = runner(prompt, cfg, cwd=project_path)
-        if _check_agent_result(task, status, result) is not None:
-            return True
+        _check_agent_result(task, status, result)  # 失败抛 RetryableFailure
 
         _write_product(product, result.stdout)  # E8.5 调度器落盘
         vr = parse_verdict(product)
         if vr.error is not None:
-            _halt_human(task, status, vr.error, vr.detail)
-            return True
+            # VERDICT 缺失/冲突/拼错：Agent 没按格式出，重跑一次往往就好，故可重试
+            raise RetryableFailure(vr.error, vr.detail)
         verdicts[who] = vr.verdict
 
     # 记录本轮 verdict 留痕（供 SUMMARY / 控制台）

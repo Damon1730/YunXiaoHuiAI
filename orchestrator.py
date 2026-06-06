@@ -19,7 +19,7 @@ from pathlib import Path
 
 from scheduler.config import Config, EPICS_DIR, LOGS_DIR, TEMPLATES_DIR, ROOT_DIR
 from scheduler.logger import setup_logging
-from scheduler import status_store, engine, console, epic_summary, repository
+from scheduler import status_store, engine, console, epic_summary, repository, archive_sync
 
 
 def selftest() -> int:
@@ -112,27 +112,53 @@ def run() -> int:
 
     server = console.serve_in_thread(cfg.console_host, cfg.console_port)
     url = f"http://{cfg.console_host}:{cfg.console_port}"
+
+    # A：启动后在终端醒目打印控制台地址。webbrowser.open 在某些环境会静默失败
+    # （返回 False 或抛异常），以前被 except:pass 吞掉，用户只见终端没动静、
+    # 浏览器没弹，误以为“启动失败”。这里把结果显式告知，并始终打印手动地址。
+    opened = False
     if cfg.auto_open_browser:
         try:
-            webbrowser.open(url)
-        except Exception:
-            pass
-    log.info("控制台地址: %s", url)
+            opened = webbrowser.open(url)
+        except Exception as e:
+            log.warning("自动打开浏览器失败: %s", e)
+    banner = (
+        "\n" + "=" * 56 + "\n"
+        f"  云小绘调度器控制台已就绪\n"
+        f"  👉 {url}\n"
+        + ("  （浏览器应已自动打开；若没有，请手动复制上面地址）\n"
+           if opened else
+           "  ⚠ 浏览器未自动打开，请手动在浏览器输入上面地址\n")
+        + "  本窗口为调度器服务，请勿关闭；停止请按 Ctrl+C\n"
+        + "=" * 56 + "\n"
+    )
+    print(banner, flush=True)
+    log.info("控制台地址: %s (auto_open=%s)", url, opened)
 
     poll = cfg.poll_interval_sec
+    settled_logged = False  # “已全部完成、待命中”只记一次日志，避免每轮刷屏
     try:
         while True:
             # 把所有能自动推进的任务一路跑到底（多轮直到无变化）
             while engine.tick(cfg) > 0:
                 pass
             epic_summary.update_epics()
+            # B：Epic 全归档后异步同步个人 RAG（后台线程，不阻塞主循环；只在主循环调用）
+            archive_sync.sync_pending(cfg)
 
             pending = _pending_human(cfg)
-            if _all_settled(cfg):
-                log.info("所有任务到达终态且无人工待办，调度器退出。")
-                break
-            if pending:
-                log.info("有 %d 个任务待人工处理，挂起控制台等待操作…", pending)
+            # 常驻语义：双击启动即后台待命，干完所有活也不退出，只随时等新任务/验收，
+            # 直到许先生 Ctrl+C 或点停止脚本。（去掉旧的“全部完成即退出”break）
+            if _all_settled(cfg) and not archive_sync.has_inflight():
+                if not settled_logged:
+                    log.info("所有任务已完成，调度器后台待命中（随时可加新任务；停止请 Ctrl+C / 停止脚本）。")
+                    settled_logged = True
+            else:
+                settled_logged = False  # 又有活了，下次空闲时重新记一次
+                if archive_sync.has_inflight():
+                    log.info("仍有 Epic 归档在后台同步中，保持运行等待其完成…")
+                if pending:
+                    log.info("有 %d 个任务待人工处理，挂起控制台等待操作…", pending)
             time.sleep(poll)
     except KeyboardInterrupt:
         log.info("收到 Ctrl+C，调度器退出。")
