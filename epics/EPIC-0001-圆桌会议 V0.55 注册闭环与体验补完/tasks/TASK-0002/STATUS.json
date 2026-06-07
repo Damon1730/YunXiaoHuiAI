@@ -1,0 +1,37 @@
+{
+  "task_id": "TASK-0002",
+  "epic_id": "EPIC-0001",
+  "project_path": "E:\\AI项目\\圆桌会议",
+  "state": "design_acceptance",
+  "assignee": null,
+  "next_action": "await_design_acceptance",
+  "input_files": [
+    "TASK.md",
+    "PLAN.md"
+  ],
+  "output_files": [
+    "DEV_LOG.md"
+  ],
+  "requires_human": true,
+  "max_fix_rounds": 2,
+  "current_fix_round": 0,
+  "locked_by": null,
+  "updated_at": "2026-06-07T20:21:52",
+  "version": 1,
+  "error": null,
+  "is_git_repo": true,
+  "need_design": true,
+  "reviewers": [
+    "codex",
+    "hermes"
+  ],
+  "design_round": 1,
+  "review_round": 0,
+  "fix_round": 0,
+  "review_history": [],
+  "pending_question": null,
+  "last_qa": null,
+  "rag_sync_state": null,
+  "rag_synced_at": null,
+  "rag_sync_error": null
+}

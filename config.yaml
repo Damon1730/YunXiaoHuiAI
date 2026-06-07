@@ -23,6 +23,14 @@ agents:
     exec: "C:/Users/Administrator.BF-202407291654/.npm-global/claude.cmd"
     extra_args: ["--dangerously-skip-permissions", "--model", "claude-opus-4-8"]
     timeout_sec: 600            # A10.3 硬超时，超时杀进程转人工
+    # 认证身份固定（根因修复）：调度器可能被 Hermes 等父进程拉起，会继承父进程注入的
+    # ANTHROPIC_*（如麦冬 profile 的 key），导致 claude.cmd 用错认证而 403。
+    # 这里声明：拉起 claude 子进程时，从 .env 读以下变量并强制覆盖父进程同名变量，
+    # 保证调度器始终用同一套 mdapi 身份，并与主会话命中同一缓存池。
+    # 变量值放 .env（不进 git）；此处只列要注入的变量名。
+    inject_env:
+      - ANTHROPIC_BASE_URL
+      - ANTHROPIC_AUTH_TOKEN
   codex:
     # V0.2：review/设计统一用 codex exec -C <dir> "<prompt>"，Codex 自写 VERDICT，
     # 调度器捕获 stdout 落盘（A 方案，不再用 codex review --uncommitted）。

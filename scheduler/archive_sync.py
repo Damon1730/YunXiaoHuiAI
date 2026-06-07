@@ -22,6 +22,7 @@ skill，把这份 SUMMARY 同步进个人档案库 Markdown + AnythingLLM RAG。
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import threading
@@ -100,10 +101,16 @@ def _run_claude_archive(prompt: str, cfg: Config) -> tuple[bool, str]:
     """
     cmd = [cfg.agent_exec("claude"), "-p", *cfg.archive_sync_extra_args]
     log.info("拉起 Claude 归档 skill: %s (timeout=%ss)", " ".join(cmd), cfg.archive_sync_timeout)
+    # 同 run_claude：覆盖父进程继承的 ANTHROPIC_*，让归档用调度器自己的认证身份
+    overlay = cfg.claude_env()
+    child_env = None
+    if overlay:
+        child_env = os.environ.copy()
+        child_env.update(overlay)
     try:
         proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace",
+            text=True, encoding="utf-8", errors="replace", env=child_env,
         )
     except (FileNotFoundError, OSError) as e:
         return False, f"launch_error: {e}"

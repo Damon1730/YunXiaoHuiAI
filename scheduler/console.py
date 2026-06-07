@@ -66,7 +66,7 @@ def _figma_link(task, st: dict) -> str:
     if not m:
         return ""
     url = m.group(0)
-    return f"<a href='{_esc(url)}' target='_blank'>🎨 Figma 设计稿</a>"
+    return f"<a href='{_esc(url)}' target='_blank' rel='noreferrer'>Figma 设计稿</a>"
 
 
 def _verdict_badges(st: dict) -> str:
@@ -77,11 +77,30 @@ def _verdict_badges(st: dict) -> str:
     parts = []
     for h in history:
         items = " ".join(
-            f"{k}:{'✅' if v == 'pass' else '❌'}{v}"
+            f"{k}:{v}"
             for k, v in h.items() if k != "round"
         )
         parts.append(f"r{h.get('round')}[{items}]")
     return _esc(" ".join(parts))
+
+
+def _verdict_chips(st: dict) -> str:
+    """把 review_history 渲染成紧凑 verdict chip。"""
+    history = st.get("review_history", [])
+    if not history:
+        return ""
+    chips: list[str] = []
+    for h in history:
+        round_no = _esc(h.get("round", "?"))
+        for reviewer, verdict in h.items():
+            if reviewer == "round":
+                continue
+            v = str(verdict)
+            tone = "pass" if v == "pass" else "reject"
+            chips.append(
+                f"<span class='chip verdict {tone}'>r{round_no} {_esc(reviewer)} {_esc(v)}</span>"
+            )
+    return "".join(chips)
 
 
 # “需人工”的两类语义：正常卡口（流程设计就该停这等你拍板）/ 异常刹车（出事了，附 error 码）
@@ -111,11 +130,11 @@ def _human_reason(st: dict) -> str:
         reason, howto = _ERROR_REASON.get(
             err, (f"异常刹车：{err}", "自动重试已用尽或属逻辑错，排因后点「继续任务」。")
         )
-        return f"⚠️ 异常刹车 · {reason} 👉 {howto}"
+        return f"异常刹车 · {reason} 处理建议：{howto}"
     # 无 error = 正常卡口
     state = st.get("state")
     reason = _NORMAL_GATE_REASON.get(state, "流程到达人工卡口，等你操作。")
-    return f"⏳ 正常卡口 · {reason}"
+    return f"正常卡口 · {reason}"
 
 
 # 从 TASK.md 抽 “## 验收标准” 节（到下一个 ## 之前），人工验收时折叠展示，省得翻文件
@@ -149,7 +168,7 @@ def _criteria_html(task, st: dict) -> str:
         return ""
     dk = _esc(f"crit:{task.task_key}")
     return (
-        f"<details class='crit' data-dk='{dk}'><summary>📋 验收标准（点开逐条对照）</summary>"
+        f"<details class='crit' data-dk='{dk}'><summary>验收标准（点开逐条对照）</summary>"
         f"<pre>{_esc(body)}</pre></details>"
     )
 
@@ -160,16 +179,16 @@ def _qa_html(st: dict, task) -> str:
     pending = st.get("pending_question")
     if pending:
         parts.append(
-            f"<div class='qa pending'>⌛ 已提交问题，等调度器答疑中："
+            f"<div class='qa pending'>已提交问题，等调度器答疑中："
             f"{_esc(pending.get('text', ''))}</div>"
         )
     last = st.get("last_qa")
     if last:
-        tag = "✅" if last.get("ok") else "⚠️"
+        tag = "已答复" if last.get("ok") else "答疑失败"
         dk = _esc(f"qa:{task.task_key}")
         parts.append(
             f"<details class='qa' data-dk='{dk}'><summary>"
-            f"💬 最近答疑 {tag}（{_esc(last.get('assignee'))} · {_esc(last.get('answered_at'))}）</summary>"
+            f"最近答疑 {tag}（{_esc(last.get('assignee'))} · {_esc(last.get('answered_at'))}）</summary>"
             f"<div class='q'>问：{_esc(last.get('question'))}</div>"
             f"<pre class='a'>{_esc(last.get('answer'))}</pre></details>"
         )
@@ -208,33 +227,43 @@ def _rag_badge(epic) -> str:
     state = es.get("rag_sync_state")
     if state == "syncing":
         started = es.get("rag_sync_started_at", "")
-        return f"<span class='rag syncing'>⏳ RAG 同步中…（{_esc(started)} 起，后台进行，不阻塞）</span>"
+        return f"<span class='rag syncing'>RAG 同步中（{_esc(started)} 起，后台进行，不阻塞）</span>"
     if state == "done" or es.get("rag_synced_at"):
-        return f"<span class='rag done'>✅ RAG 已同步（{_esc(es.get('rag_synced_at'))}）</span>"
+        return f"<span class='rag done'>RAG 已同步（{_esc(es.get('rag_synced_at'))}）</span>"
     if state == "error" or es.get("rag_sync_error"):
-        return (f"<span class='rag err'>⚠️ RAG 同步失败：{_esc(es.get('rag_sync_error'))} "
+        return (f"<span class='rag err'>RAG 同步失败：{_esc(es.get('rag_sync_error'))} "
                 f"（不自动重发，清 rag_sync_error/rag_sync_state 后下轮重试）</span>")
     return ""
 
 
 def _render_rows() -> str:
-    """渲染表头之外的所有任务行（含 epic 分组），供整页渲染与 /rows 局部刷新共用。"""
+    """渲染控制台工作台片段，供整页渲染与 /rows 局部刷新共用。"""
     epic_summary.update_epics()  # 刷新前先更新 epic 进度/SUMMARY
-    rows: list[str] = []
     epics = repository.list_epics()
+    task_items: list[tuple[object, object, dict]] = []
     for epic in epics:
-        prog = epic_summary.epic_progress(epic)
-        rows.append(
-            f"<tr class='epic'><td colspan='6'><b>{_esc(epic.epic_id)}</b> "
-            f"— {_esc(epic_summary.derive_epic_state(epic))} "
-            f"（{prog['archived']}/{prog['total']} 已归档）{_rag_badge(epic)}</td></tr>"
-        )
         for task in repository.list_tasks(epic):
-            st = task.read_status()
-            rows.append(_render_task_row(task, st))
+            task_items.append((epic, task, task.read_status()))
+
     if not epics:
-        rows.append("<tr><td colspan='6'>暂无任务。请用 import_plan.py 导入计划，或 create_task.py 建任务。</td></tr>")
-    return "\n".join(rows)
+        return (
+            "<div class='console-grid empty-workbench'>"
+            "<aside class='epic-rail'><div class='brand-mark'>云小绘</div>"
+            "<div class='rail-note'>V0.35 控制台</div></aside>"
+            "<main class='kanban-shell'><section class='empty-state'>"
+            "<h2>暂无任务</h2><p>当前 epics 目录下没有可展示的任务。调度器会保持待命。</p>"
+            "</section></main><aside class='inspector'><h2>任务详情</h2>"
+            "<p class='muted'>选中任务后，这里展示 STATUS.json 摘要和人工操作。</p></aside></div>"
+        )
+
+    focus = _choose_focus_task(task_items)
+    return (
+        "<div class='console-grid'>"
+        f"{_render_epic_rail(epics)}"
+        f"{_render_kanban(task_items)}"
+        f"{_render_inspector(focus)}"
+        "</div>"
+    )
 
 
 def _render_page(host: str, port: int) -> str:
@@ -242,45 +271,227 @@ def _render_page(host: str, port: int) -> str:
     return _PAGE_TMPL.format(host=host, port=port, rows=_render_rows(), refresh_js=_REFRESH_JS)
 
 
-def _render_task_row(task, st: dict) -> str:
-    state = st.get("state", "?")
-    human = "🛑 需人工" if st.get("requires_human") else ""
-    reason = _human_reason(st)
-    reason_html = f"<div class='reason'>{_esc(reason)}</div>" if reason else ""
-    err = f"<span class='err'>{_esc(st.get('error'))}</span>" if st.get("error") else ""
-    figma = _figma_link(task, st)
-    verdicts = _verdict_badges(st)
-    extra = " ".join(x for x in (figma, verdicts) if x)
+_LANES: list[tuple[str, str, set[str]]] = [
+    ("design", "待设计", {"new", "need_design", "design_done"}),
+    ("design-gate", "待审设计", {"design_acceptance"}),
+    ("build", "待开发", {"ready_to_build", "build_done"}),
+    ("review", "双审中", {"need_review", "review_done"}),
+    ("fix", "待修复", {"need_fix", "fix_done"}),
+    ("acceptance", "人工验收", {"need_acceptance"}),
+    ("accepted", "已验收", {"accepted"}),
+    ("done", "已归档/阻塞", {"archived", "blocked", "failed", "timeout"}),
+]
 
-    btn_html = []
+
+def _lane_for_state(state: str) -> str:
+    for key, _label, states in _LANES:
+        if state in states:
+            return key
+    return "done"
+
+
+def _choose_focus_task(task_items: list[tuple[object, object, dict]]):
+    """详情栏默认聚焦最需要人工关注的任务。"""
+    if not task_items:
+        return None
+    for item in task_items:
+        _epic, _task, st = item
+        if st.get("requires_human") and st.get("error"):
+            return item
+    for item in task_items:
+        _epic, _task, st = item
+        if st.get("requires_human"):
+            return item
+    return task_items[0]
+
+
+def _render_epic_rail(epics) -> str:
+    items: list[str] = []
+    for epic in epics:
+        prog = epic_summary.epic_progress(epic)
+        state = epic_summary.derive_epic_state(epic)
+        total = prog["total"]
+        archived = prog["archived"]
+        active = total - archived
+        states = prog.get("states", {})
+        human = 0
+        for task in repository.list_tasks(epic):
+            if task.read_status().get("requires_human"):
+                human += 1
+        items.append(
+            "<article class='epic-pill'>"
+            f"<div><strong>{_esc(epic.epic_id)}</strong><span>{_esc(state)}</span></div>"
+            f"<div class='epic-counts'><b>{archived}/{total}</b><span>已归档</span></div>"
+            f"<div class='rail-metrics'><span>{active} 活跃</span><span>{human} 人工</span>"
+            f"<span>{_esc(states.get('need_fix', 0))} 修复</span></div>"
+            f"{_rag_badge(epic)}"
+            "</article>"
+        )
+    return (
+        "<aside class='epic-rail'>"
+        "<div class='brand-block'><div class='brand-mark'>云小绘</div>"
+        "<div class='rail-note'>控制台 V0.35</div></div>"
+        "<div class='rail-facts'><span>127.0.0.1:18790</span>"
+        "<span>5 秒局部刷新</span><span>STATUS.json 唯一写入</span></div>"
+        "<div class='rail-section-title'>Epics</div>"
+        f"{''.join(items)}"
+        "</aside>"
+    )
+
+
+def _render_kanban(task_items: list[tuple[object, object, dict]]) -> str:
+    grouped: dict[str, list[tuple[object, object, dict]]] = {key: [] for key, _label, _states in _LANES}
+    for item in task_items:
+        _epic, _task, st = item
+        grouped.setdefault(_lane_for_state(st.get("state", "")), []).append(item)
+
+    lanes: list[str] = []
+    for key, label, _states in _LANES:
+        cards = [_render_task_card(task, st) for _epic, task, st in grouped.get(key, [])]
+        empty = "<div class='lane-empty'>无任务</div>" if not cards else ""
+        lanes.append(
+            f"<section class='lane lane-{key}'>"
+            f"<header><span>{label}</span><b>{len(cards)}</b></header>"
+            f"<div class='lane-cards'>{''.join(cards)}{empty}</div>"
+            "</section>"
+        )
+    return (
+        "<main class='kanban-shell'>"
+        "<div class='topline'><div><h1>云小绘调度器 控制台</h1>"
+        "<p>看板按真实状态机分组；人只通过合法按钮推进任务。</p></div>"
+        "<div class='status-strip'><span>localhost</span><span>局部刷新</span><span>单任务串行</span></div></div>"
+        f"<div class='kanban-board'>{''.join(lanes)}</div>"
+        "<footer class='service-log'><span>服务日志</span><code>调度器后台待命；人工卡口保持挂起，等待按钮操作。</code></footer>"
+        "</main>"
+    )
+
+
+def _button_forms(task, st: dict, compact: bool = False) -> str:
+    btn_html: list[str] = []
     for action, label, need_note in _buttons_for(st):
         placeholder = _NOTE_PLACEHOLDER.get(action, "填写打回意见")
         note_input = (
             f"<input type='text' name='note' placeholder='{placeholder}' "
-            "style='width:200px;margin-right:4px'>" if need_note else ""
+            f"class='note-input {'compact' if compact else ''}'>" if need_note else ""
         )
         btn_html.append(
-            f"<form method='post' action='/action' style='display:inline'>"
+            f"<form method='post' action='/action' class='action-form {'with-note' if need_note else ''}'>"
             f"<input type='hidden' name='task_key' value='{_esc(task.task_key)}'>"
             f"<input type='hidden' name='action' value='{action}'>"
             f"{note_input}"
             f"<button type='submit' class='btn {action}'>{label}</button></form>"
         )
-    view = (
-        f"<form method='get' action='/open' style='display:inline'>"
+    btn_html.append(
+        f"<form method='get' action='/open' class='action-form'>"
         f"<input type='hidden' name='task_key' value='{_esc(task.task_key)}'>"
         f"<button type='submit' class='btn view'>打开目录</button></form>"
     )
-    criteria_html = _criteria_html(task, st)
-    qa_html = _qa_html(st, task)
+    return "<div class='actions'>" + "".join(btn_html) + "</div>"
+
+
+def _round_chips(st: dict) -> str:
+    chips = []
+    for key, label in (("design_round", "D"), ("review_round", "R"), ("fix_round", "F")):
+        val = int(st.get(key, 0) or 0)
+        if val:
+            chips.append(f"<span class='chip round'>{label}{val}</span>")
+    return "".join(chips)
+
+
+def _render_task_card(task, st: dict) -> str:
+    state = st.get("state", "?")
+    reason = _human_reason(st)
+    reason_html = f"<div class='reason'>{_esc(reason)}</div>" if reason else ""
+    err = f"<div class='err'>错误：{_esc(st.get('error'))}</div>" if st.get("error") else ""
+    figma = _figma_link(task, st)
+    figma_html = f"<span class='extra link-slot'>{figma}</span>" if figma else ""
+    human_class = " human" if st.get("requires_human") else ""
+    error_class = " error-card" if st.get("error") else ""
+    archived_class = " archived" if state in ("archived", "accepted") else ""
+    assignee = st.get("assignee") or "调度器"
+    title_path = task.product_path("TASK.md")
+    title = task.task_id
+    if title_path.exists():
+        for ln in title_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = ln.strip("# ").strip()
+            if stripped:
+                title = stripped[:38]
+                break
     return (
-        f"<tr><td>{_esc(task.task_key)}</td>"
-        f"<td>{_esc(_state_label(state))}<br><span class='extra'>{extra}</span></td>"
-        f"<td>{_esc(st.get('assignee'))}</td>"
-        f"<td>{human} {err}{reason_html}{criteria_html}{qa_html}</td>"
-        f"<td>{_esc(st.get('updated_at'))}</td>"
-        f"<td>{''.join(btn_html)} {view}</td></tr>"
+        f"<article class='task-card{human_class}{error_class}{archived_class}'>"
+        f"<div class='card-head'><code>{_esc(task.task_key)}</code><span class='state'>{_esc(_state_label(state))}</span></div>"
+        f"<h3>{_esc(title)}</h3>"
+        f"<div class='meta-row'><span class='chip assignee'>{_esc(assignee)}</span>"
+        f"<span class='chip'>{'git' if st.get('is_git_repo') else 'non-git'}</span>{_round_chips(st)}</div>"
+        f"<div class='verdict-row'>{_verdict_chips(st)}</div>"
+        f"{figma_html}{err}{reason_html}"
+        f"<div class='updated'>更新：{_esc(st.get('updated_at'))}</div>"
+        f"{_criteria_html(task, st)}{_qa_html(st, task)}"
+        f"{_button_forms(task, st, compact=True)}"
+        "</article>"
     )
+
+
+def _artifact_links(task, st: dict) -> str:
+    links: list[str] = []
+    for name in ("TASK.md", "PLAN.md", "DEV_LOG.md", "QA_LOG.md"):
+        if task.product_path(name).exists():
+            links.append(f"<span>{name}</span>")
+    review_round = int(st.get("review_round", 0) or 0)
+    if review_round:
+        latest = task.review_dir(review_round)
+        for name in ("CODEX_REVIEW.md", "HERMES_REVIEW.md"):
+            if (latest / name).exists():
+                links.append(f"<span>{name}</span>")
+    fix_round = int(st.get("fix_round", 0) or 0)
+    if fix_round and (task.fix_dir(fix_round) / "FIX_LOG.md").exists():
+        links.append("<span>FIX_LOG.md</span>")
+    if not links:
+        return "<p class='muted'>暂无产物链接。</p>"
+    return "<div class='artifact-list'>" + "".join(links) + "</div>"
+
+
+def _render_inspector(focus) -> str:
+    if focus is None:
+        return "<aside class='inspector'><h2>任务详情</h2><p class='muted'>暂无任务。</p></aside>"
+    _epic, task, st = focus
+    state = st.get("state", "?")
+    reason = _human_reason(st)
+    reason_html = f"<div class='reason inspector-reason'>{_esc(reason)}</div>" if reason else ""
+    qa_html = _qa_html(st, task)
+    criteria_html = _criteria_html(task, st)
+    fields = [
+        ("state", _state_label(state)),
+        ("assignee", st.get("assignee") or "调度器"),
+        ("next_action", st.get("next_action") or "—"),
+        ("requires_human", st.get("requires_human")),
+        ("error", st.get("error") or "—"),
+        ("updated_at", st.get("updated_at") or "—"),
+    ]
+    field_html = "".join(
+        f"<div><span>{_esc(k)}</span><strong>{_esc(v)}</strong></div>" for k, v in fields
+    )
+    criteria_block = criteria_html or "<p class='muted'>当前状态无验收标准展示。</p>"
+    qa_block = qa_html or ""
+    verdict_block = _verdict_chips(st) or "<span class='muted'>暂无 review_history</span>"
+    return (
+        "<aside class='inspector'>"
+        "<div class='inspector-eyebrow'>当前焦点</div>"
+        f"<h2>{_esc(task.task_key)}</h2>"
+        f"<div class='inspector-state'>{_esc(_state_label(state))}</div>"
+        f"{reason_html}"
+        f"<section><h3>STATUS.json 摘要</h3><div class='field-grid'>{field_html}</div></section>"
+        f"<section><h3>人工操作</h3>{_button_forms(task, st)}</section>"
+        f"<section><h3>验收与答疑</h3>{criteria_block}{qa_block}</section>"
+        f"<section><h3>Review 留痕</h3><div class='verdict-row'>{verdict_block}</div></section>"
+        f"<section><h3>产物</h3>{_artifact_links(task, st)}</section>"
+        "</aside>"
+    )
+
+
+def _render_task_row(task, st: dict) -> str:
+    """兼容旧测试命名：现在渲染为看板任务卡。"""
+    return _render_task_card(task, st)
 
 
 # 局部刷新脚本：每 5s 抓 /rows 替换表格，而非整页 reload。
@@ -325,45 +536,190 @@ _REFRESH_JS = """
 
 _PAGE_TMPL = """<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>云小绘调度器 控制台</title>
 <style>
-  body {{ font-family: "Microsoft YaHei", sans-serif; margin: 24px; background:#f7f8fa; color:#222; }}
-  h1 {{ font-size: 20px; }}
-  .sub {{ color:#888; font-size:12px; margin-bottom:16px; }}
-  table {{ border-collapse: collapse; width: 100%; background:#fff; }}
-  th, td {{ border:1px solid #e3e6ea; padding:8px 10px; text-align:left; font-size:13px; vertical-align:top; }}
-  th {{ background:#f0f2f5; }}
-  tr.epic td {{ background:#eef3ff; font-size:14px; }}
-  .rag {{ margin-left:10px; font-size:12px; padding:2px 8px; border-radius:10px; }}
-  .rag.syncing {{ background:#fef5e7; color:#b9770e; }}
-  .rag.done {{ background:#eafaf1; color:#1e8449; }}
-  .rag.err {{ background:#fdecea; color:#c0392b; }}
-  .err {{ color:#c0392b; font-weight:bold; }}
-  .reason {{ color:#555; font-size:12px; margin-top:4px; line-height:1.5; max-width:420px; }}
-  .crit {{ margin-top:6px; max-width:440px; }}
-  .crit summary {{ cursor:pointer; color:#2c3e50; font-size:12px; font-weight:bold; }}
-  .crit pre {{ white-space:pre-wrap; background:#f4f6f8; padding:8px; border-radius:4px; font-size:12px; line-height:1.5; margin:6px 0 0; }}
-  .qa {{ margin-top:6px; max-width:440px; font-size:12px; }}
-  .qa.pending {{ color:#b9770e; }}
-  .qa summary {{ cursor:pointer; color:#2980b9; }}
-  .qa .q {{ color:#555; margin:4px 0; }}
-  .qa pre.a {{ white-space:pre-wrap; background:#eef6ff; padding:8px; border-radius:4px; line-height:1.5; margin:0; }}
-  .extra {{ color:#888; font-size:11px; }}
-  .btn {{ border:none; border-radius:4px; padding:4px 10px; margin:2px; cursor:pointer; color:#fff; font-size:12px; }}
-  .accept, .design_accept {{ background:#27ae60; }}
-  .reject, .design_reject {{ background:#e67e22; }}
-  .pause {{ background:#7f8c8d; }} .resume {{ background:#2980b9; }} .ask {{ background:#16a085; }}
-  .archive {{ background:#8e44ad; }} .view {{ background:#34495e; }}
+  :root {{
+    --bg:#f5f6f2; --surface:#fffefa; --surface-2:#f1f3ee; --line:#dcdfd6;
+    --text:#20231f; --muted:#6b7068; --faint:#8d938a; --emerald:#2f7d5b;
+    --amber:#b1721b; --amber-bg:#fff7e6; --red:#b84337; --red-bg:#fff0ed;
+    --slate:#46515d; --link:#315f8d; --radius:8px;
+  }}
+  * {{ box-sizing:border-box; }}
+  body {{
+    margin:0; min-height:100vh; color:var(--text);
+    font-family:"Microsoft YaHei","Noto Sans SC",system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+    background:linear-gradient(180deg,#fafaf7 0%,var(--bg) 100%);
+    font-size:13px;
+  }}
+  code, .field-grid strong {{ font-family:"Cascadia Mono","SFMono-Regular",Consolas,monospace; }}
+  button, input {{ font:inherit; }}
+  a {{ color:var(--link); text-decoration:none; }}
+  a:hover {{ text-decoration:underline; }}
+  .shell {{ min-height:100vh; padding:14px; }}
+  #taskrows {{ min-height:calc(100vh - 28px); }}
+  .console-grid {{
+    display:grid; grid-template-columns:240px minmax(0,1fr) 340px; gap:12px;
+    min-height:calc(100vh - 28px);
+  }}
+  .epic-rail, .kanban-shell, .inspector {{
+    background:rgba(255,254,250,.92); border:1px solid var(--line); border-radius:var(--radius);
+  }}
+  .epic-rail {{ padding:14px; overflow:auto; }}
+  .brand-block {{ border-bottom:1px solid var(--line); padding-bottom:14px; margin-bottom:14px; }}
+  .brand-mark {{ font-size:22px; line-height:1; font-weight:700; letter-spacing:0; }}
+  .rail-note {{ color:var(--muted); margin-top:7px; font-size:12px; }}
+  .rail-facts {{ display:grid; gap:7px; margin-bottom:18px; }}
+  .rail-facts span {{
+    display:block; padding:7px 8px; border-radius:6px; background:var(--surface-2);
+    color:var(--muted); font-size:12px;
+  }}
+  .rail-section-title {{ color:var(--faint); font-size:11px; margin:0 0 8px; }}
+  .epic-pill {{
+    padding:10px; border:1px solid var(--line); border-radius:7px; background:var(--surface);
+    margin-bottom:9px;
+  }}
+  .epic-pill strong {{ display:block; font-size:13px; }}
+  .epic-pill span {{ color:var(--muted); font-size:12px; }}
+  .epic-counts {{ display:flex; align-items:baseline; gap:6px; margin-top:8px; }}
+  .epic-counts b {{ font-size:20px; }}
+  .rail-metrics {{ display:flex; flex-wrap:wrap; gap:5px; margin-top:8px; }}
+  .rail-metrics span, .rag {{
+    display:inline-flex; align-items:center; padding:3px 6px; border-radius:5px;
+    background:var(--surface-2); color:var(--muted); font-size:11px;
+  }}
+  .rag {{ margin-top:8px; }}
+  .rag.syncing {{ background:var(--amber-bg); color:var(--amber); }}
+  .rag.done {{ background:#eaf5ef; color:var(--emerald); }}
+  .rag.err {{ background:var(--red-bg); color:var(--red); }}
+  .kanban-shell {{ display:flex; flex-direction:column; min-width:0; overflow:hidden; }}
+  .topline {{
+    display:flex; justify-content:space-between; gap:16px; padding:16px 18px;
+    border-bottom:1px solid var(--line);
+  }}
+  h1 {{ margin:0; font-size:22px; line-height:1.15; letter-spacing:0; }}
+  .topline p {{ margin:5px 0 0; color:var(--muted); }}
+  .status-strip {{ display:flex; align-items:center; gap:6px; flex-wrap:wrap; justify-content:flex-end; }}
+  .status-strip span {{
+    padding:5px 8px; border-radius:6px; border:1px solid var(--line);
+    color:var(--muted); background:var(--surface);
+  }}
+  .kanban-board {{
+    display:grid; grid-template-columns:repeat(8, minmax(176px,1fr));
+    gap:10px; overflow-x:auto; padding:12px; flex:1; min-height:0;
+  }}
+  .lane {{ background:#f7f8f4; border:1px solid var(--line); border-radius:var(--radius); min-height:100%; }}
+  .lane header {{
+    position:sticky; top:0; z-index:1; display:flex; justify-content:space-between;
+    padding:10px 10px 8px; border-bottom:1px solid var(--line); background:#f7f8f4;
+    border-radius:var(--radius) var(--radius) 0 0;
+  }}
+  .lane header span {{ font-weight:650; }}
+  .lane header b {{ color:var(--muted); font-weight:600; }}
+  .lane-acceptance header, .lane-design-gate header {{ border-left:4px solid var(--amber); padding-left:8px; }}
+  .lane-done {{ opacity:.86; }}
+  .lane-cards {{ padding:9px; display:grid; gap:9px; align-content:start; }}
+  .lane-empty {{ color:var(--faint); border:1px dashed var(--line); border-radius:7px; padding:18px 10px; text-align:center; }}
+  .task-card {{
+    background:var(--surface); border:1px solid var(--line); border-radius:7px; padding:10px;
+    transition:transform .18s ease, border-color .18s ease, background .18s ease;
+  }}
+  .task-card:hover {{ transform:translateY(-1px); border-color:#cbd0c5; }}
+  .task-card.human {{ border-left:4px solid var(--amber); padding-left:8px; background:#fffdf7; }}
+  .task-card.error-card {{ border-top:3px solid var(--red); background:#fffafa; }}
+  .task-card.archived {{ background:#f5f6f3; color:#4f554d; }}
+  .card-head {{ display:flex; justify-content:space-between; align-items:flex-start; gap:8px; }}
+  .card-head code {{ color:#1f3d35; font-size:11px; word-break:break-all; }}
+  .state {{ color:var(--muted); font-size:11px; text-align:right; }}
+  .task-card h3 {{ margin:8px 0 9px; font-size:14px; line-height:1.35; font-weight:650; }}
+  .meta-row, .verdict-row {{ display:flex; flex-wrap:wrap; gap:5px; margin:6px 0; }}
+  .chip {{
+    display:inline-flex; align-items:center; gap:3px; padding:3px 6px; border-radius:5px;
+    background:var(--surface-2); color:var(--muted); font-size:11px;
+  }}
+  .chip.assignee {{ color:var(--slate); background:#eef1f2; }}
+  .chip.round {{ color:#5a4b30; background:#f7edd9; }}
+  .chip.verdict.pass {{ color:var(--emerald); background:#eaf5ef; }}
+  .chip.verdict.reject {{ color:var(--red); background:var(--red-bg); }}
+  .extra, .updated {{ color:var(--faint); font-size:11px; }}
+  .link-slot {{ display:block; margin-top:7px; }}
+  .updated {{ margin-top:8px; }}
+  .err {{ color:var(--red); background:var(--red-bg); padding:7px; border-radius:6px; margin-top:7px; font-weight:600; }}
+  .reason {{
+    color:#5d4a25; background:var(--amber-bg); border-left:3px solid var(--amber);
+    font-size:12px; margin-top:7px; line-height:1.5; padding:7px 8px; border-radius:5px;
+  }}
+  .crit, .qa {{ margin-top:7px; max-width:100%; font-size:12px; }}
+  .crit summary, .qa summary {{ cursor:pointer; color:var(--slate); font-weight:650; }}
+  .crit pre, .qa pre.a {{
+    white-space:pre-wrap; background:#f2f4ef; padding:8px; border-radius:6px;
+    font-size:12px; line-height:1.55; margin:6px 0 0;
+  }}
+  .qa.pending {{ color:var(--amber); background:var(--amber-bg); padding:7px; border-radius:6px; }}
+  .qa .q {{ color:var(--muted); margin:5px 0; }}
+  .actions {{ display:flex; flex-wrap:wrap; gap:6px; margin-top:9px; }}
+  .action-form {{ display:flex; flex-wrap:wrap; gap:5px; align-items:center; }}
+  .action-form.with-note {{ width:100%; }}
+  .note-input {{
+    min-width:160px; flex:1; border:1px solid var(--line); border-radius:6px;
+    padding:6px 7px; background:#fff; color:var(--text);
+  }}
+  .note-input:focus {{ outline:2px solid #d8b36f; border-color:var(--amber); }}
+  .btn {{
+    border:1px solid transparent; border-radius:6px; padding:6px 9px; cursor:pointer;
+    color:#fff; font-size:12px; line-height:1; min-height:28px; transition:transform .16s ease, opacity .16s ease;
+  }}
+  .btn:hover {{ opacity:.92; }}
+  .btn:active {{ transform:translateY(1px); }}
+  .btn:focus-visible {{ outline:2px solid #9fc2ad; outline-offset:2px; }}
+  .accept, .design_accept {{ background:var(--emerald); }}
+  .reject, .design_reject {{ background:var(--amber); }}
+  .pause {{ background:#758079; }} .resume {{ background:#486e92; }} .ask {{ background:#287466; }}
+  .archive {{ background:#5d6470; }} .view {{ background:#343b43; }}
+  .service-log {{
+    display:flex; gap:10px; align-items:center; border-top:1px solid var(--line);
+    padding:9px 14px; color:var(--muted); background:#fbfbf8;
+  }}
+  .service-log span {{ font-weight:650; color:var(--text); }}
+  .service-log code {{ color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
+  .inspector {{ padding:14px; overflow:auto; }}
+  .inspector-eyebrow {{ color:var(--faint); font-size:11px; margin-bottom:6px; }}
+  .inspector h2 {{ font-size:16px; line-height:1.3; margin:0 0 8px; word-break:break-all; }}
+  .inspector h3 {{ font-size:12px; margin:0 0 8px; color:var(--muted); font-weight:650; }}
+  .inspector section {{ border-top:1px solid var(--line); padding-top:12px; margin-top:12px; }}
+  .inspector-state {{
+    display:inline-flex; padding:5px 7px; border-radius:6px; background:var(--surface-2);
+    color:var(--muted); font-size:12px;
+  }}
+  .inspector-reason {{ margin-top:10px; }}
+  .field-grid {{ display:grid; gap:6px; }}
+  .field-grid div {{ display:grid; grid-template-columns:108px minmax(0,1fr); gap:8px; align-items:start; }}
+  .field-grid span {{ color:var(--faint); }}
+  .field-grid strong {{ font-size:12px; word-break:break-word; font-weight:500; }}
+  .artifact-list {{ display:flex; flex-wrap:wrap; gap:6px; }}
+  .artifact-list span {{ padding:5px 7px; border-radius:6px; background:var(--surface-2); color:var(--slate); font-size:12px; }}
+  .muted {{ color:var(--faint); }}
+  .empty-workbench .kanban-shell {{ align-items:center; justify-content:center; }}
+  .empty-state {{ padding:32px; text-align:center; }}
+  @media (max-width:1180px) {{
+    .console-grid {{ grid-template-columns:210px minmax(0,1fr); }}
+    .inspector {{ grid-column:1 / -1; max-height:none; }}
+  }}
+  @media (max-width:760px) {{
+    .shell {{ padding:8px; }}
+    .console-grid {{ display:block; }}
+    .epic-rail, .kanban-shell, .inspector {{ margin-bottom:10px; }}
+    .topline {{ display:block; }}
+    .status-strip {{ justify-content:flex-start; margin-top:10px; }}
+    .kanban-board {{ grid-template-columns:none; grid-auto-flow:column; grid-auto-columns:minmax(260px,88vw); }}
+  }}
 </style></head>
 <body>
-  <h1>云小绘调度器 控制台 V0.2</h1>
-  <div class="sub">本机 {host}:{port} · 每 5 秒局部刷新（不打断展开/输入）· 调度器是 STATUS.json 唯一写入者</div>
-  <table id="tasktable">
-    <thead><tr><th>任务(task_key)</th><th>状态</th><th>执行方</th><th>人工/异常</th><th>更新时间</th><th>操作</th></tr></thead>
-    <tbody id="taskrows">
-    {rows}
-    </tbody>
-  </table>
+  <div class="shell">
+    <section id="taskrows">
+      {rows}
+    </section>
+  </div>
   <script>{refresh_js}</script>
 </body></html>
 """
@@ -451,4 +807,3 @@ def serve_in_thread(host: str, port: int) -> ThreadingHTTPServer:
     t.start()
     log.info("控制台已启动: http://%s:%s", host, port)
     return server
-

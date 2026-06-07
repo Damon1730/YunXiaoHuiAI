@@ -1,0 +1,39 @@
+{
+  "task_id": "",
+  "epic_id": "EPIC-0001",
+  "project_path": "",
+  "state": "epic_running",
+  "assignee": null,
+  "next_action": null,
+  "input_files": [],
+  "output_files": [],
+  "requires_human": false,
+  "max_fix_rounds": 2,
+  "current_fix_round": 0,
+  "locked_by": null,
+  "updated_at": "2026-06-07T20:43:35",
+  "version": 1,
+  "error": null,
+  "is_git_repo": false,
+  "need_design": false,
+  "reviewers": [
+    "codex",
+    "hermes"
+  ],
+  "design_round": 0,
+  "review_round": 0,
+  "fix_round": 0,
+  "review_history": [],
+  "pending_question": null,
+  "last_qa": null,
+  "rag_sync_state": null,
+  "rag_synced_at": null,
+  "rag_sync_error": null,
+  "progress": {
+    "ready_to_build": 1,
+    "design_acceptance": 1,
+    "need_acceptance": 2
+  },
+  "total_tasks": 4,
+  "archived_tasks": 0
+}
