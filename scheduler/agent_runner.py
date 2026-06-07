@@ -15,14 +15,17 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 from scheduler.config import Config
 from scheduler.logger import get_logger
+from scheduler import single_instance
 
 log = get_logger()
 
@@ -56,15 +59,33 @@ def _run(
     cwd: Optional[Path],
     timeout_sec: int,
     stdin_input: Optional[str] = None,
+    env_overlay: Optional[dict[str, str]] = None,
+    watchdog_grace_sec: int = 30,
 ) -> AgentResult:
     """统一的子进程执行：捕获输出、硬超时、超时杀进程树。
 
     stdin_input：若提供，则经管道喂给子进程的标准输入（utf-8 编码）。
     用于 Windows 下规避 `.cmd` 经 cmd.exe 传中文命令行参数被截断的问题
     （见会议纪要附录 U：claude.cmd -p "<中文>" 会坏，改 stdin 喂即解）。
+
+    env_overlay：若提供，则在「继承当前进程环境」的基础上叠加这些键值并覆盖
+    同名变量，再交给子进程（根因修复：覆盖父进程如 Hermes 注入的 ANTHROPIC_*，
+    让 claude.cmd 始终用调度器自己的认证身份）。为 None 时行为不变，纯继承。
+
+    watchdog_grace_sec（D3）：communicate(timeout) 之外的第二道保险。起一个独立的
+    wall-clock 看门狗线程，到 timeout_sec + watchdog_grace_sec 仍未返回则强制杀进程树。
+    根因：子进程被外部 taskkill 后，communicate 的 timeout 在这个边界不可靠（管道句柄
+    仍开着、communicate 永不返回），主循环会被一棒卡死（本次 TASK-0003 8 分钟假死）。
+    看门狗保证 _run 必在宽限期内脱身、主循环必恢复。
     """
-    log.info("调用命令: %s (cwd=%s, timeout=%ss, stdin=%s)",
-             " ".join(cmd), cwd, timeout_sec, "是" if stdin_input is not None else "否")
+    log.info("调用命令: %s (cwd=%s, timeout=%ss, stdin=%s, env_overlay=%s)",
+             " ".join(cmd), cwd, timeout_sec,
+             "是" if stdin_input is not None else "否",
+             ",".join(sorted(env_overlay)) if env_overlay else "无")
+    child_env = None
+    if env_overlay:
+        child_env = os.environ.copy()
+        child_env.update(env_overlay)
     try:
         proc = subprocess.Popen(
             cmd,
@@ -75,20 +96,53 @@ def _run(
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=child_env,
         )
     except (FileNotFoundError, OSError) as e:
         log.error("命令启动失败: %s", e)
         return AgentResult(False, None, "", str(e), False, error="launch_error")
 
+    # D7：登记本调度器拉起的子进程 PID，崩溃/退出时可回收，不留孤儿。
+    single_instance.register_child(proc.pid)
+
+    # D3：独立 wall-clock 看门狗。communicate 在子进程被外部杀掉的边界可能永不返回，
+    # 看门狗到「硬超时 + 宽限」仍见进程存活就强杀进程树，逼 communicate 脱身。
+    watchdog_done = threading.Event()  # communicate 返回后置位，通知看门狗撤退
+    watchdog_killed = threading.Event()  # 看门狗确实动手强杀了 -> 按 timeout 语义归类
+
+    def _watchdog() -> None:
+        deadline = timeout_sec + max(watchdog_grace_sec, 0)
+        if watchdog_done.wait(deadline):
+            return  # communicate 已返回，看门狗撤退
+        if proc.poll() is None:
+            log.error("看门狗触发：命令超过 %ss 仍未返回，强杀进程树 pid=%s",
+                      deadline, proc.pid)
+            watchdog_killed.set()
+            _kill_tree(proc)
+
+    wd = threading.Thread(target=_watchdog, daemon=True, name=f"watchdog-{proc.pid}")
+    wd.start()
+
     try:
-        stdout, stderr = proc.communicate(input=stdin_input, timeout=timeout_sec)
-    except subprocess.TimeoutExpired:
-        log.error("命令超时 (%ss)，杀进程树 pid=%s", timeout_sec, proc.pid)
-        _kill_tree(proc)
         try:
-            stdout, stderr = proc.communicate(timeout=10)
-        except Exception:
-            stdout, stderr = "", ""
+            stdout, stderr = proc.communicate(input=stdin_input, timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            log.error("命令超时 (%ss)，杀进程树 pid=%s", timeout_sec, proc.pid)
+            _kill_tree(proc)
+            try:
+                stdout, stderr = proc.communicate(timeout=10)
+            except Exception:
+                stdout, stderr = "", ""
+            return AgentResult(False, None, stdout, stderr, True, error="timeout")
+        finally:
+            watchdog_done.set()  # 通知看门狗撤退（communicate 已返回，无论正常还是超时）
+    finally:
+        single_instance.unregister_child(proc.pid)  # D7：子进程已了结，出台账
+
+    # 看门狗强杀场景：communicate 因子进程被外部强杀而返回，按超时语义归类，
+    # 而非 nonzero_exit —— 让 engine 的 RetryableFailure(timeout) 走对的重试/转人工路径。
+    if watchdog_killed.is_set():
+        log.error("命令被看门狗强杀（communicate 未自行超时返回）-> error=timeout")
         return AgentResult(False, None, stdout, stderr, True, error="timeout")
 
     rc = proc.returncode
@@ -116,7 +170,9 @@ def run_claude(prompt: str, cfg: Config, cwd: Optional[Path] = None) -> AgentRes
     走原生 .exe，不受影响，故只改这一条。回归测试钉死此契约，防回退。
     """
     cmd = [cfg.agent_exec("claude"), "-p", *cfg.agent_extra_args("claude")]
-    return _run(cmd, cwd, cfg.agent_timeout("claude"), stdin_input=prompt)
+    return _run(cmd, cwd, cfg.agent_timeout("claude"),
+                stdin_input=prompt, env_overlay=cfg.claude_env(),
+                watchdog_grace_sec=cfg.agent_watchdog_grace_sec)
 
 
 def run_codex_exec(prompt: str, cfg: Config, project_path: Path) -> AgentResult:
@@ -131,7 +187,8 @@ def run_codex_exec(prompt: str, cfg: Config, project_path: Path) -> AgentResult:
     """
     cmd = [cfg.agent_exec("codex"), "exec", "--skip-git-repo-check",
            "-C", str(project_path), prompt]
-    return _run(cmd, project_path, cfg.agent_timeout("codex"))
+    return _run(cmd, project_path, cfg.agent_timeout("codex"),
+                watchdog_grace_sec=cfg.agent_watchdog_grace_sec)
 
 
 def run_hermes_review(prompt: str, cfg: Config, cwd: Optional[Path] = None) -> AgentResult:
@@ -148,4 +205,5 @@ def run_hermes_review(prompt: str, cfg: Config, cwd: Optional[Path] = None) -> A
     if template and template[0] == "hermes":
         template[0] = cfg.agent_exec("hermes")
     cmd = _fill_template(template, prompt)
-    return _run(cmd, cwd, cfg.agent_timeout("hermes"))
+    return _run(cmd, cwd, cfg.agent_timeout("hermes"),
+                watchdog_grace_sec=cfg.agent_watchdog_grace_sec)

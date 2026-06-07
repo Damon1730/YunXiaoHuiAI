@@ -11,10 +11,33 @@ import yaml
 # 项目根目录 = 本文件的上两级 (scheduler/config.py -> 项目根)
 ROOT_DIR = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT_DIR / "config.yaml"
+ENV_PATH = ROOT_DIR / ".env"
 
 EPICS_DIR = ROOT_DIR / "epics"
 TEMPLATES_DIR = ROOT_DIR / "templates"
 LOGS_DIR = ROOT_DIR / "logs"
+
+
+def _load_dotenv(path: Path) -> dict[str, str]:
+    """极简 .env 解析：KEY=VALUE 一行一对，# 注释与空行跳过。
+
+    不引第三方依赖。值不去引号外的转义，按字面读取（够用：我们只放 URL 和 token）。
+    缺文件返回空 dict（不报错：允许靠系统环境变量兜底）。
+    """
+    result: dict[str, str] = {}
+    if not path.exists():
+        return result
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key:
+                result[key] = val
+    return result
 
 
 class Config:
@@ -93,6 +116,37 @@ class Config:
 
     def agent_timeout(self, agent: str) -> int:
         return int(self.get(f"agents.{agent}.timeout_sec", 600))
+
+    @property
+    def agent_watchdog_grace_sec(self) -> int:
+        """D3 看门狗宽限：communicate(timeout) 之外再等这么久仍未返回则强杀进程树。
+
+        根因：子进程被外部杀掉时 communicate 的 timeout 不可靠（管道仍开、永不返回），
+        独立 wall-clock 看门狗到 timeout + 本宽限就强杀，保证主循环必脱身（本次假死 8 分钟）。
+        """
+        return int(self.get("orchestrator.agent_watchdog_grace_sec", 30))
+
+    def claude_env(self) -> dict[str, str]:
+        """拉起 claude 子进程时要强制注入/覆盖的环境变量。
+
+        根因修复：调度器可能被 Hermes 等父进程拉起，继承其注入的 ANTHROPIC_*
+        （麦冬 profile 的 key），导致 claude.cmd 用错认证而 403。这里按
+        config 的 agents.claude.inject_env 列表，从 .env（ENV_PATH）取值，
+        返回 {VAR: VALUE}，由 agent_runner 叠加到子进程环境上，覆盖父进程同名值。
+
+        缺失处理：列表里声明了但 .env 没给值的变量跳过（不注入空串，避免把
+        合法的继承值清成空导致更难排查）。.env 不存在则返回空 dict。
+        """
+        names = self.get("agents.claude.inject_env", []) or []
+        if not names:
+            return {}
+        dotenv = _load_dotenv(ENV_PATH)
+        overlay: dict[str, str] = {}
+        for name in names:
+            val = dotenv.get(name)
+            if val:
+                overlay[name] = val
+        return overlay
 
     @property
     def log_level(self) -> str:

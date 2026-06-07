@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import sys
 import tempfile
 import time
@@ -19,7 +20,12 @@ from pathlib import Path
 
 from scheduler.config import Config, EPICS_DIR, LOGS_DIR, TEMPLATES_DIR, ROOT_DIR
 from scheduler.logger import setup_logging
-from scheduler import status_store, engine, console, epic_summary, repository, archive_sync
+from scheduler import (
+    status_store, engine, console, epic_summary, repository, archive_sync,
+    single_instance,
+)
+
+LOCK_PATH = ROOT_DIR / ".orchestrator.lock"
 
 
 def selftest() -> int:
@@ -108,7 +114,32 @@ def run() -> int:
     """
     cfg = Config.load()
     log = setup_logging(cfg.log_dir, cfg.log_level)
-    log.info("云小绘调度器 V0.2 启动")
+
+    # D2 单实例锁：启动第一步。已有实例运行则立即退出，绝不再起一个去抢任务。
+    # 同时传 agent 可执行名给锁模块，供 D7 重启时核验孤儿身份、防误杀无关进程。
+    exec_names = set()
+    for agent in ("claude", "codex", "hermes"):
+        try:
+            exec_names.add(Path(cfg.agent_exec(agent)).name)
+        except KeyError:
+            pass
+    try:
+        single_instance.acquire(LOCK_PATH, cfg.console_port, exec_names=exec_names)
+    except single_instance.AlreadyRunning as e:
+        msg = (
+            "\n" + "=" * 56 + "\n"
+            f"  ⚠ {e}\n"
+            "  本机已有一个调度器在跑，不再启动第二个（防互相抢任务/互相杀）。\n"
+            "  要操作请打开上面的控制台地址；要重启请先停掉在跑的那个。\n"
+            + "=" * 56 + "\n"
+        )
+        print(msg, flush=True)
+        log.warning("检测到已有实例运行，本进程退出：%s", e)
+        return 3
+    # D7：进程退出兜底回收名下子进程 + 删锁（异常崩溃也走 atexit）。
+    atexit.register(single_instance.release)
+
+    log.info("云小绘调度器 V0.4 启动")
 
     server = console.serve_in_thread(cfg.console_host, cfg.console_port)
     url = f"http://{cfg.console_host}:{cfg.console_port}"
@@ -164,6 +195,7 @@ def run() -> int:
         log.info("收到 Ctrl+C，调度器退出。")
     finally:
         server.shutdown()
+        single_instance.release()  # 正常退出路径：reap 子进程 + 删锁（与 atexit 幂等）
     return 0
 
 
