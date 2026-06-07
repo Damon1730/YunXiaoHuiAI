@@ -555,3 +555,99 @@ def test_engine_qa_design_node_uses_codex(epics, monkeypatch):
     engine.process_task(task, _cfg())
     assert used["codex"] is True and used["claude"] is False
     assert task.read_status()["last_qa"]["assignee"] == "codex"
+
+
+# ── V0.4 D5：真进行态进出 + 执行元数据 + 僵尸回落 ─────────────
+def test_build_enters_progress_and_writes_meta(epics, monkeypatch):
+    """build 调 Agent 时任务先进 building 进行态、带 active_pid；成功后清元数据 -> build_done。"""
+    import os
+    tdir = _make_task(epics, state="ready_to_build")
+    seen = {}
+
+    def fake_claude(prompt, cfg, cwd=None):
+        # Agent 执行的当下，STATUS 应处于 building 且写好执行元数据
+        st = status_store.read_status(tdir / "STATUS.json")
+        seen["state"] = st["state"]
+        seen["active_pid"] = st["active_pid"]
+        seen["started_at"] = st["started_at"]
+        seen["run_id"] = st["active_run_id"]
+        (Path(cwd) / "DEV_LOG.md").write_text(
+            "## 修改文件\nx\n## 自测结果\nok\n## 未完成风险\n无\n<!-- DONE: build_done -->\n",
+            encoding="utf-8")
+        return AgentResult(True, 0, "ok", "", False)
+
+    monkeypatch.setattr(engine.agent_runner, "run_claude", fake_claude)
+    task = repository.all_tasks()[0]
+    engine.process_task(task, _cfg())
+    st = task.read_status()
+    # 执行当下确实在进行态、元数据齐
+    assert seen["state"] == "building"
+    assert seen["active_pid"] == os.getpid()
+    assert seen["started_at"] and seen["run_id"]
+    # 成功收尾：推进到 build_done，元数据清回 None
+    assert st["state"] == "build_done"
+    assert st["active_pid"] is None
+    assert st["started_at"] is None
+    assert st["active_run_id"] is None
+
+
+def test_build_failure_falls_back_to_predecessor(epics, monkeypatch):
+    """build 非零退出（重试用尽）：进行态回落 ready_to_build，转人工，元数据清掉。"""
+    _make_task(epics, state="ready_to_build")
+
+    def fake_fail(prompt, cfg, cwd=None):
+        return AgentResult(False, 1, "", "boom", False, error="nonzero_exit")
+
+    monkeypatch.setattr(engine.agent_runner, "run_claude", fake_fail)
+    task = repository.all_tasks()[0]
+    engine.process_task(task, _cfg(auto_retry_attempts=1))
+    st = task.read_status()
+    assert st["state"] == "ready_to_build"     # 回落前驱，不卡在 building
+    assert st["requires_human"] is True
+    assert st["error"] == "nonzero_exit"
+    assert st["active_pid"] is None             # 元数据已清，重启不会误判僵尸
+
+
+def test_zombie_progress_recovered_when_pid_dead(epics, monkeypatch):
+    """僵尸进行态：停在 building 且 active_pid 已死 -> 回落 ready_to_build 重跑。"""
+    _make_task(epics, state="building",
+               started_at="2026-06-06 10:00:00", active_pid=999999,
+               active_run_id="building-x-999999")
+    # active_pid 已死
+    monkeypatch.setattr(engine.single_instance, "_is_alive", lambda pid: False)
+    task = repository.all_tasks()[0]
+    changed = engine.process_task(task, _cfg())
+    st = task.read_status()
+    assert changed is True
+    assert st["state"] == "ready_to_build"      # 回落重跑
+    assert st["active_pid"] is None
+    assert st["started_at"] is None
+
+
+def test_zombie_progress_left_alone_when_pid_alive(epics, monkeypatch):
+    """进行态 active_pid 仍存活（非本进程）：保守不动，避免双重执行。"""
+    _make_task(epics, state="reviewing",
+               started_at="2026-06-06 10:00:00", active_pid=424242,
+               active_run_id="reviewing-x-424242")
+    monkeypatch.setattr(engine.single_instance, "_is_alive", lambda pid: True)
+    task = repository.all_tasks()[0]
+    changed = engine.process_task(task, _cfg())
+    st = task.read_status()
+    assert changed is False
+    assert st["state"] == "reviewing"           # 未动
+    assert st["active_pid"] == 424242
+
+
+def test_dual_review_passes_through_reviewing(epics, monkeypatch):
+    """双审经 reviewing 进行态：全 pass 收尾后元数据清空 -> need_acceptance。"""
+    tdir = _make_task(epics, state="need_review")
+    fc, fh = _fake_review_runner("pass", "pass")
+    monkeypatch.setattr(engine.agent_runner, "run_codex_exec", fc)
+    monkeypatch.setattr(engine.agent_runner, "run_hermes_review", fh)
+
+    task = repository.all_tasks()[0]
+    engine.process_task(task, _cfg())
+    st = task.read_status()
+    assert st["state"] == "need_acceptance"
+    assert st["active_pid"] is None            # 进行态元数据已清
+    assert st["started_at"] is None

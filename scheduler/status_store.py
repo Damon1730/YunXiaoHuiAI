@@ -43,6 +43,12 @@ DEFAULT_STATUS: dict[str, Any] = {
     "design_round": 0,
     "review_round": 0,
     "fix_round": 0,
+    # ── D5 真进行态执行元数据（许先生 2026-06-07 拍板）──────────
+    # 进入 building/designing/reviewing/fixing 时由 engine 写入，Agent 返回后清回 None。
+    # 重启时据 active_pid 是否存活判定僵尸进行态、回落前驱重跑（配合 D2 单实例锁 + D7）。
+    "started_at": None,        # 本次进行态开始时间（人类可读）
+    "active_pid": None,        # 驱动本次执行的调度器进程 PID
+    "active_run_id": None,     # 本次执行唯一标识（进行态-时间戳-pid）
     # ── 留痕：每轮 review 的 verdict（供 SUMMARY / 控制台展示）──
     # 形如 [{"round": 1, "codex": "reject", "hermes": "pass"}, ...]
     "review_history": [],

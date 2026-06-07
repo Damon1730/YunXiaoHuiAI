@@ -6,11 +6,13 @@ from scheduler import state_machine as sm
 from scheduler.status_store import new_status
 
 
-# ── 合法转移 ────────────────────────────────────────────
+# ── 合法转移（V0.4 D5：经进行态，不再直跳）──────────────────
 def test_valid_forward_transitions():
-    assert sm.is_valid_transition("ready_to_build", "build_done")
+    assert sm.is_valid_transition("ready_to_build", "building")
+    assert sm.is_valid_transition("building", "build_done")
     assert sm.is_valid_transition("build_done", "need_review")
-    assert sm.is_valid_transition("need_review", "review_done")
+    assert sm.is_valid_transition("need_review", "reviewing")
+    assert sm.is_valid_transition("reviewing", "review_done")
     assert sm.is_valid_transition("review_done", "need_acceptance")
     assert sm.is_valid_transition("review_done", "need_fix")
     assert sm.is_valid_transition("need_acceptance", "accepted")
@@ -19,10 +21,52 @@ def test_valid_forward_transitions():
 
 def test_design_stage_transitions():
     assert sm.is_valid_transition("new", "need_design")
-    assert sm.is_valid_transition("need_design", "design_done")
+    assert sm.is_valid_transition("need_design", "designing")
+    assert sm.is_valid_transition("designing", "design_done")
     assert sm.is_valid_transition("design_done", "design_acceptance")
     assert sm.is_valid_transition("design_acceptance", "ready_to_build")
     assert sm.is_valid_transition("design_acceptance", "need_design")  # 设计打回
+
+
+# ── V0.4 D5 进行态：进出 + 回落 ──────────────────────────
+def test_progress_states_enter_and_exit():
+    # 等待态 -> 进行态
+    assert sm.is_valid_transition("ready_to_build", "building")
+    assert sm.is_valid_transition("need_design", "designing")
+    assert sm.is_valid_transition("need_review", "reviewing")
+    assert sm.is_valid_transition("need_fix", "fixing")
+    # 进行态 -> 产物态
+    assert sm.is_valid_transition("building", "build_done")
+    assert sm.is_valid_transition("designing", "design_done")
+    assert sm.is_valid_transition("reviewing", "review_done")
+    assert sm.is_valid_transition("fixing", "fix_done")
+
+
+def test_progress_states_can_fall_back_to_predecessor():
+    """崩溃/超时/僵尸：进行态可回落前驱等待态重跑。"""
+    assert sm.is_valid_transition("building", "ready_to_build")
+    assert sm.is_valid_transition("designing", "need_design")
+    assert sm.is_valid_transition("reviewing", "need_review")
+    assert sm.is_valid_transition("fixing", "need_fix")
+
+
+def test_old_direct_jumps_removed():
+    """许先生拍板：废弃旧直跳路径，强制经进行态。"""
+    assert not sm.is_valid_transition("ready_to_build", "build_done")
+    assert not sm.is_valid_transition("need_design", "design_done")
+    assert not sm.is_valid_transition("need_review", "review_done")
+    assert not sm.is_valid_transition("need_fix", "fix_done")
+
+
+def test_progress_maps_consistent():
+    """ENTER_PROGRESS / PROGRESS_PREDECESSOR / PROGRESS_SUCCESS 自洽。"""
+    assert set(sm.ENTER_PROGRESS.values()) == sm.PROGRESS_STATES
+    for wait, prog in sm.ENTER_PROGRESS.items():
+        assert sm.PROGRESS_PREDECESSOR[prog] == wait
+        assert sm.is_valid_transition(wait, prog)            # 进得去
+        assert sm.is_valid_transition(prog, wait)            # 回得来
+        succ = sm.PROGRESS_SUCCESS[prog]
+        assert sm.is_valid_transition(prog, succ)            # 成功推得动
 
 
 def test_human_pushback_transition():
@@ -135,15 +179,18 @@ def test_bridge_targets_are_valid_transitions():
         assert sm.is_valid_transition(src, dst), f"{src}->{dst} 桥接但非法"
 
 
-# ── 自动态路由目标也必须是合法转移 ──────────────────────
-def test_route_success_states_are_valid_transitions():
+# ── 自动态路由目标经进行态可达（V0.4 D5：success_state 是进行态的产物态）──
+def test_route_success_states_reachable_via_progress():
     for st in sm.AUTO_STATES:
         r = sm.route(new_status("T1", state=st))
         assert r is not None
         if r.requires_human:
             continue  # 人工态由按钮驱动，success_state 仅作记录
-        assert sm.is_valid_transition(st, r.success_state), (
-            f"{st}->{r.success_state} 路由但非法"
+        # 自动 Agent 态先进进行态，进行态再推到 success_state
+        prog = sm.ENTER_PROGRESS[st]
+        assert sm.is_valid_transition(st, prog), f"{st}->{prog} 进行态入口非法"
+        assert sm.is_valid_transition(prog, r.success_state), (
+            f"{prog}->{r.success_state} 进行态产物推进非法"
         )
 
 
@@ -155,8 +202,12 @@ def test_terminal_states():
 
 
 def test_state_counts():
-    assert len(sm.TASK_STATES) == 13
+    # V0.2 的 13 个稳定态 + V0.4 D5 的 4 个进行态 = 17
+    assert len(sm.TASK_STATES) == 17
     assert len(sm.EPIC_STATES) == 5
+    assert sm.PROGRESS_STATES == {"designing", "building", "reviewing", "fixing"}
+    for p in sm.PROGRESS_STATES:
+        assert p in sm.TASK_STATES
     # V0.1 旧态确已移除
     assert "need_codex_review" not in sm.TASK_STATES
     assert "need_review" in sm.TASK_STATES

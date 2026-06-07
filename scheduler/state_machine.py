@@ -15,22 +15,51 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
-# ── 子任务状态（V0.2，顺序即推荐流转顺序）───────────────────
+# ── 子任务状态（V0.2 稳定态 + V0.4 D5 真进行态，顺序即推荐流转顺序）──────
 TASK_STATES: list[str] = [
     "new",
     "need_design",        # 可选：Codex 出 figma 设计稿
+    "designing",          # D5 进行态：Codex 正在出设计稿
     "design_done",        # 设计产物达标（桥接到人工审核）
     "design_acceptance",  # 人工审核设计稿
     "ready_to_build",
+    "building",           # D5 进行态：Claude 正在开发
     "build_done",
     "need_review",        # Codex + Hermes 双审
+    "reviewing",          # D5 进行态：双审正在进行
     "review_done",        # 双审产物齐 + verdict 解析完（桥接判定）
     "need_fix",
+    "fixing",             # D5 进行态：Claude 正在修复
     "fix_done",
     "need_acceptance",
     "accepted",
     "archived",
 ]
+
+# ── D5 真进行态（许先生 2026-06-07 拍板）───────────────────────
+# 调 Agent 之前先推进到进行态、写执行元数据（started_at/active_pid/active_run_id），
+# Agent 返回后再推进产物态。重启时据 active_pid 是否存活判定僵尸进行态、回落前驱重跑。
+# 命名已拍板：building/designing/reviewing/fixing（暂不加 cancelling）。
+PROGRESS_STATES: set[str] = {"designing", "building", "reviewing", "fixing"}
+
+# 自动等待态 → 对应进行态（调 Agent 前先进这一步）。
+ENTER_PROGRESS: dict[str, str] = {
+    "need_design": "designing",
+    "ready_to_build": "building",
+    "need_review": "reviewing",
+    "need_fix": "fixing",
+}
+
+# 进行态 → 其前驱等待态（崩溃/超时/僵尸时回落到这里重跑）。
+PROGRESS_PREDECESSOR: dict[str, str] = {v: k for k, v in ENTER_PROGRESS.items()}
+
+# 进行态 → 产物达标后推进到的态（Agent 成功返回后走这一步）。
+PROGRESS_SUCCESS: dict[str, str] = {
+    "designing": "design_done",
+    "building": "build_done",
+    "reviewing": "review_done",
+    "fixing": "fix_done",
+}
 
 # 异常态（A5 error 配合），不在正常链路内，可从任意自动态进入
 TASK_ERROR_STATES: set[str] = {"failed", "timeout", "blocked"}
@@ -51,17 +80,24 @@ def reviewers_ok(reviewers) -> bool:
     norm = [str(r).strip().lower() for r in reviewers]
     return len(norm) == 2 and set(norm) == set(REQUIRED_REVIEWERS)
 
-# ── 合法转移图（防乱跳）──────────────────────────────────
+# ── 合法转移图（防乱跳；V0.4 D5 强制经进行态，不留旧直跳路径）────────
+# 许先生拍板（纪要 AC2 + Hermes AB3.2）：废弃 ready_to_build→build_done 等直跳，
+# 一律 need_* → *ing → *_done，单一路线，避免"停在 build_done 无法区分是否经过 building"
+# 这类僵尸态回落歧义。进行态还可回落到前驱等待态（崩溃/超时重跑）。
 VALID_TRANSITIONS: dict[str, set[str]] = {
     "new": {"need_design", "ready_to_build"},      # need_design=false 直接开发
-    "need_design": {"design_done"},
+    "need_design": {"designing"},
+    "designing": {"design_done", "need_design"},   # 成功 / 回落重跑
     "design_done": {"design_acceptance"},
     "design_acceptance": {"ready_to_build", "need_design"},  # 通过 / 打回重设计
-    "ready_to_build": {"build_done"},
+    "ready_to_build": {"building"},
+    "building": {"build_done", "ready_to_build"},  # 成功 / 回落重跑
     "build_done": {"need_review"},
-    "need_review": {"review_done"},
+    "need_review": {"reviewing"},
+    "reviewing": {"review_done", "need_review"},   # 成功 / 回落重跑
     "review_done": {"need_fix", "need_acceptance"},  # 任一 reject -> 修；全 pass -> 验收
-    "need_fix": {"fix_done"},
+    "need_fix": {"fixing"},
+    "fixing": {"fix_done", "need_fix"},            # 成功 / 回落重跑
     "fix_done": {"need_review"},                     # 修复后必回双审复核
     "need_acceptance": {"accepted", "need_fix"},     # 人工：通过 / 打回带意见
     "accepted": {"archived"},

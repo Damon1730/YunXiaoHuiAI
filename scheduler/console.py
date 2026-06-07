@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import urllib.parse
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -29,11 +30,12 @@ log = get_logger()
 
 # 状态 -> 中文展示
 _STATE_CN = {
-    "new": "新建", "need_design": "待设计", "design_done": "设计完成",
+    "new": "新建", "need_design": "待设计",
+    "designing": "设计中", "design_done": "设计完成",
     "design_acceptance": "待审设计",
-    "ready_to_build": "待开发", "build_done": "开发完成",
-    "need_review": "待双审", "review_done": "双审完成",
-    "need_fix": "待修复", "fix_done": "修复完成",
+    "ready_to_build": "待开发", "building": "开发中", "build_done": "开发完成",
+    "need_review": "待双审", "reviewing": "双审中", "review_done": "双审完成",
+    "need_fix": "待修复", "fixing": "修复中", "fix_done": "修复完成",
     "need_acceptance": "待人工验收", "accepted": "已验收", "archived": "已归档",
     "blocked": "阻塞", "failed": "失败", "timeout": "超时",
 }
@@ -274,6 +276,7 @@ def _render_page(host: str, port: int) -> str:
 _LANES: list[tuple[str, str, set[str]]] = [
     ("design", "待设计", {"new", "need_design", "design_done"}),
     ("design-gate", "待审设计", {"design_acceptance"}),
+    ("progress", "⚡进行中", {"designing", "building", "reviewing", "fixing"}),
     ("build", "待开发", {"ready_to_build", "build_done"}),
     ("review", "双审中", {"need_review", "review_done"}),
     ("fix", "待修复", {"need_fix", "fix_done"}),
@@ -281,6 +284,43 @@ _LANES: list[tuple[str, str, set[str]]] = [
     ("accepted", "已验收", {"accepted"}),
     ("done", "已归档/阻塞", {"archived", "blocked", "failed", "timeout"}),
 ]
+
+
+# D5 进行态 -> 正在干活的 Agent（看板「进行中」卡片展示用）
+_PROGRESS_AGENT = {
+    "designing": "codex", "building": "claude",
+    "reviewing": "codex+hermes", "fixing": "claude",
+}
+
+
+def _elapsed_str(started_at: str | None) -> str:
+    """据 started_at 推算已耗时（粗粒度，秒/分钟），解析失败返回空串。"""
+    if not started_at:
+        return ""
+    try:
+        start = datetime.strptime(started_at, "%Y-%m-%d %H:%M:%S")
+    except (ValueError, TypeError):
+        return ""
+    secs = int((datetime.now() - start).total_seconds())
+    if secs < 0:
+        return ""
+    if secs < 60:
+        return f"{secs}s"
+    return f"{secs // 60}m{secs % 60}s"
+
+
+def _progress_html(st: dict) -> str:
+    """进行态卡片展示 Agent + 动作 + 已耗时（D5「⚡进行中」lane）。"""
+    state = st.get("state", "")
+    if state not in _PROGRESS_AGENT:
+        return ""
+    agent = _PROGRESS_AGENT[state]
+    elapsed = _elapsed_str(st.get("started_at"))
+    elapsed_html = f" · 已耗时 {_esc(elapsed)}" if elapsed else ""
+    return (
+        f"<div class='progress-row'>⚡ {_esc(agent)} 执行中"
+        f"（{_esc(_STATE_CN.get(state, state))}）{elapsed_html}</div>"
+    )
 
 
 def _lane_for_state(state: str) -> str:
@@ -424,7 +464,7 @@ def _render_task_card(task, st: dict) -> str:
         f"<div class='meta-row'><span class='chip assignee'>{_esc(assignee)}</span>"
         f"<span class='chip'>{'git' if st.get('is_git_repo') else 'non-git'}</span>{_round_chips(st)}</div>"
         f"<div class='verdict-row'>{_verdict_chips(st)}</div>"
-        f"{figma_html}{err}{reason_html}"
+        f"{_progress_html(st)}{figma_html}{err}{reason_html}"
         f"<div class='updated'>更新：{_esc(st.get('updated_at'))}</div>"
         f"{_criteria_html(task, st)}{_qa_html(st, task)}"
         f"{_button_forms(task, st, compact=True)}"
@@ -605,7 +645,7 @@ _PAGE_TMPL = """<!DOCTYPE html>
     color:var(--muted); background:var(--surface);
   }}
   .kanban-board {{
-    display:grid; grid-template-columns:repeat(8, minmax(176px,1fr));
+    display:grid; grid-template-columns:repeat(9, minmax(176px,1fr));
     gap:10px; overflow-x:auto; padding:12px; flex:1; min-height:0;
   }}
   .lane {{ background:#f7f8f4; border:1px solid var(--line); border-radius:var(--radius); min-height:100%; }}
@@ -617,6 +657,12 @@ _PAGE_TMPL = """<!DOCTYPE html>
   .lane header span {{ font-weight:650; }}
   .lane header b {{ color:var(--muted); font-weight:600; }}
   .lane-acceptance header, .lane-design-gate header {{ border-left:4px solid var(--amber); padding-left:8px; }}
+  .lane-progress header {{ border-left:4px solid var(--emerald); padding-left:8px; }}
+  .lane-progress {{ background:#f1f7f3; }}
+  .progress-row {{
+    color:#1f5d44; background:#eaf5ef; border-left:3px solid var(--emerald);
+    font-size:12px; margin-top:7px; padding:6px 8px; border-radius:5px; font-weight:600;
+  }}
   .lane-done {{ opacity:.86; }}
   .lane-cards {{ padding:9px; display:grid; gap:9px; align-content:start; }}
   .lane-empty {{ color:var(--faint); border:1px dashed var(--line); border-radius:7px; padding:18px 10px; text-align:center; }}

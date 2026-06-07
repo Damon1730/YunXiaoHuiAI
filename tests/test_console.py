@@ -164,3 +164,25 @@ def test_page_has_no_meta_refresh(server):
     assert "http-equiv=\"refresh\"" not in body and "http-equiv='refresh'" not in body
     assert "fetch('/rows'" in body             # 局部刷新脚本在
     assert "data-dk" in body                   # 折叠块带恢复用标识
+
+
+# ── V0.4 D5：进行中 lane ─────────────────────────────────
+def test_progress_lane_shows_active_task(server):
+    """进行态任务进「⚡进行中」lane，展示 Agent + 已耗时。"""
+    base, ed = server
+    _make_task(ed, state="building", started_at="2026-06-06 10:00:00",
+               active_pid=12345, active_run_id="building-x-12345")
+    code, body = _get(base + "/")
+    assert code == 200
+    assert "进行中" in body            # lane 标题
+    assert "claude" in body            # building 由 claude 执行
+    assert "执行中" in body            # 进行态卡片提示
+
+
+def test_progress_lane_reviewing_shows_both_agents(server):
+    base, ed = server
+    _make_task(ed, state="reviewing", started_at="2026-06-06 10:00:00",
+               active_pid=12345, active_run_id="reviewing-x-12345")
+    code, body = _get(base + "/")
+    assert "codex+hermes" in body
+    assert "双审中" in body

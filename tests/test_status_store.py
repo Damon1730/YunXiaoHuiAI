@@ -33,6 +33,10 @@ def test_read_fills_missing_fields(tmp_path: Path):
     assert back["review_round"] == 0
     assert back["fix_round"] == 0
     assert back["review_history"] == []
+    # V0.4 D5 进行态执行元数据默认 None
+    assert back["started_at"] is None
+    assert back["active_pid"] is None
+    assert back["active_run_id"] is None
 
 
 def test_read_does_not_share_mutable_defaults(tmp_path: Path):

@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from datetime import datetime
 from pathlib import Path
@@ -21,7 +22,7 @@ from typing import Optional
 from scheduler.config import Config
 from scheduler.logger import get_logger
 from scheduler import state_machine as sm
-from scheduler import status_store, agent_runner
+from scheduler import status_store, agent_runner, single_instance
 from scheduler.gate import check_product, parse_verdict
 from scheduler.repository import TaskRef, all_tasks
 from scheduler.prompts import build_prompt, build_qa_prompt
@@ -126,6 +127,41 @@ def _advance(task: TaskRef, status: dict, to_state: str, **extra) -> dict:
     return status_store.update_status(task.status_path, **fields)
 
 
+def _enter_progress(task: TaskRef, status: dict, wait_state: str) -> dict:
+    """D5：调 Agent 前从等待态推进到进行态，写执行元数据。
+
+    started_at/active_pid/active_run_id 让重启后能据 active_pid 是否存活区分
+    "旧尝试僵尸" 与 "新尝试"，是僵尸进行态回落判定（_recover_zombie）的前提。
+    """
+    prog = sm.ENTER_PROGRESS[wait_state]
+    now = datetime.now()
+    run_id = f"{prog}-{now:%Y%m%d%H%M%S}-{os.getpid()}"
+    return _advance(
+        task, status, prog,
+        started_at=f"{now:%Y-%m-%d %H:%M:%S}",
+        active_pid=os.getpid(),
+        active_run_id=run_id,
+    )
+
+
+def _clear_progress_meta() -> dict:
+    """退出进行态时清空执行元数据（成功推进 / 回落 都带上，避免残留误判僵尸）。"""
+    return {"started_at": None, "active_pid": None, "active_run_id": None}
+
+
+def _exit_progress(task: TaskRef, status: dict, to_state: str, **extra) -> dict:
+    """D5：进行态成功收尾，推进到产物态并清执行元数据。"""
+    return _advance(task, status, to_state, **_clear_progress_meta(), **extra)
+
+
+def _fallback_progress(task: TaskRef, status: dict) -> dict:
+    """D5：进行态失败/僵尸时回落到前驱等待态重跑，清执行元数据。"""
+    prog = status["state"]
+    pred = sm.PROGRESS_PREDECESSOR[prog]
+    log.warning("[%s] 进行态 %s 回落前驱 %s 重跑", task.task_key, prog, pred)
+    return _advance(task, status, pred, **_clear_progress_meta())
+
+
 def _clean_files(*paths: Path) -> None:
     """落盘前清理当前 round 旧目标文件（E8.5），避免复用过期产物。"""
     for p in paths:
@@ -140,6 +176,31 @@ def _write_product(path: Path, text: str) -> None:
     """把 Agent stdout 落盘为产物（E8.5 固定/自由命令的统一落盘入口）。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+
+
+def _recover_zombie(task: TaskRef, status: dict) -> bool:
+    """D5 僵尸进行态回落：tick 开头发现任务停在进行态 = 上次执行崩溃残留。
+
+    单任务串行下进行态本应在一次 tick 内进出；它出现在 tick 开头只能是上次运行
+    在 Agent 执行中途崩溃/被强杀留下的。据 active_pid 判活（配合 D2 单实例锁 + D7）：
+    - active_pid 已死 / 无 pid / 是本进程残留 → 真僵尸，回落前驱等待态重跑。
+    - active_pid 仍存活且非本进程 → 可能真有执行在跑（D2 理应拦住第二实例，此为兜底），
+      保守本轮不动，避免把"其实还活着的执行"误判僵尸造成双重执行（Hermes AB3.2）。
+    """
+    pid = status.get("active_pid")
+    if pid:
+        try:
+            pid = int(pid)
+        except (TypeError, ValueError):
+            pid = None
+    if pid and pid != os.getpid() and single_instance._is_alive(pid):
+        log.warning("[%s] 进行态 %s 的 active_pid=%s 仍存活，疑似仍在执行，本轮不动",
+                    task.task_key, status["state"], pid)
+        return False
+    log.warning("[%s] 检测到僵尸进行态 %s（active_pid=%s 已不在），回落重跑",
+                task.task_key, status["state"], pid)
+    _fallback_progress(task, status)
+    return True
 
 
 def process_task(task: TaskRef, cfg: Config) -> bool:
@@ -157,6 +218,10 @@ def process_task(task: TaskRef, cfg: Config) -> bool:
         return False
     if sm.is_terminal(state):
         return False
+
+    # 0) D5 僵尸进行态：进行态在 tick 开头出现 = 上次崩溃残留，据 active_pid 回落重跑
+    if state in sm.PROGRESS_STATES:
+        return _recover_zombie(task, status)
 
     # 1) 桥接态：簿记式前进，不调 Agent（new 据 need_design 分流）
     bridge = sm.next_bridge(state, status)
@@ -249,41 +314,50 @@ def _dispatch_agent_state(task: TaskRef, status: dict, routing, cfg: Config) -> 
 
 
 def _do_build(task: TaskRef, status: dict, routing, cfg: Config) -> bool:
-    """ready_to_build：Claude 开发，自写 DEV_LOG.md，闸门校验后 -> build_done。"""
+    """ready_to_build：先进 building 进行态，Claude 开发自写 DEV_LOG.md，闸门后 -> build_done。"""
     project_path = Path(status["project_path"]) if status.get("project_path") else task.dir
     product = task.product_path(routing.output_file)
     _clean_files(product)  # E8.5 清旧产物
 
-    prompt = build_prompt(routing.next_action, task, status, product_path=product)
-    result = agent_runner.run_claude(prompt, cfg, cwd=project_path)
-    _check_agent_result(task, status, result)  # 失败抛 RetryableFailure
-
-    _gate_or_raise(product, cfg, routing.success_state)
-    _advance(task, status, routing.success_state)
+    status = _enter_progress(task, status, routing.state)  # ready_to_build -> building
+    try:
+        prompt = build_prompt(routing.next_action, task, status, product_path=product)
+        result = agent_runner.run_claude(prompt, cfg, cwd=project_path)
+        _check_agent_result(task, status, result)  # 失败抛 RetryableFailure
+        _gate_or_raise(product, cfg, routing.success_state)
+    except RetryableFailure:
+        _fallback_progress(task, status)  # building -> ready_to_build 重跑
+        raise
+    _exit_progress(task, status, routing.success_state)  # building -> build_done
     return True
 
 
 def _do_design(task: TaskRef, status: dict, routing, cfg: Config) -> bool:
-    """need_design：Codex 出设计稿，捕获 stdout 落盘 design/round-NNN/DESIGN.md。"""
+    """need_design：先进 designing 进行态，Codex 出设计稿，捕获 stdout 落盘 DESIGN.md。"""
     project_path = Path(status["project_path"]) if status.get("project_path") else task.dir
     round_n = max(int(status.get("design_round", 0)), 1)
     product = task.design_dir(round_n) / "DESIGN.md"
     _clean_files(product)
 
-    prompt = build_prompt(routing.next_action, task, status)
-    result = agent_runner.run_codex_exec(prompt, cfg, project_path)
-    _check_agent_result(task, status, result)  # 失败抛 RetryableFailure
-
-    _write_product(product, result.stdout)  # E8.5 调度器落盘
-    _gate_or_raise(product, cfg, routing.success_state)
-    _advance(task, status, routing.success_state, design_round=round_n)
+    status = _enter_progress(task, status, routing.state)  # need_design -> designing
+    try:
+        prompt = build_prompt(routing.next_action, task, status)
+        result = agent_runner.run_codex_exec(prompt, cfg, project_path)
+        _check_agent_result(task, status, result)  # 失败抛 RetryableFailure
+        _write_product(product, result.stdout)  # E8.5 调度器落盘
+        _gate_or_raise(product, cfg, routing.success_state)
+    except RetryableFailure:
+        _fallback_progress(task, status)  # designing -> need_design 重跑
+        raise
+    _exit_progress(task, status, routing.success_state, design_round=round_n)
     return True
 
 
 def _do_fix(task: TaskRef, status: dict, routing, cfg: Config) -> bool:
-    """need_fix：Claude 修复，自写 fixes/round-NNN/FIX_LOG.md，闸门后 -> fix_done。
+    """need_fix：先进 fixing 进行态，Claude 修复自写 FIX_LOG.md，闸门后 -> fix_done。
 
     fix_round 在进入 need_fix 时已由 review 判定 / 验收打回自增，这里只做超限护栏。
+    超限护栏是逻辑错（不重试），故放在进入进行态之前。
     """
     project_path = Path(status["project_path"]) if status.get("project_path") else task.dir
     fix_round = int(status.get("fix_round", 0))
@@ -296,18 +370,23 @@ def _do_fix(task: TaskRef, status: dict, routing, cfg: Config) -> bool:
     product = task.fix_dir(max(fix_round, 1)) / "FIX_LOG.md"
     _clean_files(product)
     product.parent.mkdir(parents=True, exist_ok=True)  # 轮次目录先建好，Claude 直接落盘
-    prompt = build_prompt(routing.next_action, task, status, product_path=product)
-    result = agent_runner.run_claude(prompt, cfg, cwd=project_path)
-    _check_agent_result(task, status, result)  # 失败抛 RetryableFailure
 
-    _gate_or_raise(product, cfg, routing.success_state)
+    status = _enter_progress(task, status, routing.state)  # need_fix -> fixing
+    try:
+        prompt = build_prompt(routing.next_action, task, status, product_path=product)
+        result = agent_runner.run_claude(prompt, cfg, cwd=project_path)
+        _check_agent_result(task, status, result)  # 失败抛 RetryableFailure
+        _gate_or_raise(product, cfg, routing.success_state)
+    except RetryableFailure:
+        _fallback_progress(task, status)  # fixing -> need_fix 重跑
+        raise
     # 兼容旧字段 current_fix_round
-    _advance(task, status, routing.success_state, current_fix_round=fix_round)
+    _exit_progress(task, status, routing.success_state, current_fix_round=fix_round)
     return True
 
 
 def _do_review(task: TaskRef, status: dict, routing, cfg: Config) -> bool:
-    """need_review：Codex + Hermes 双审，各出带 VERDICT 报告，捕获 stdout 落盘。
+    """need_review：先进 reviewing 进行态，Codex + Hermes 双审，各出带 VERDICT 报告。
 
     E8.8 判定：两份都 pass -> need_acceptance；任一 reject -> need_fix（fix_round+1）；
     任一 verdict 缺失/冲突/拼错 -> 转人工。
@@ -318,9 +397,8 @@ def _do_review(task: TaskRef, status: dict, routing, cfg: Config) -> bool:
     reviewers = status.get("reviewers") or ["codex", "hermes"]
 
     # I2.1 / O3.1 运行时二次护栏：双 review 恒为 codex + hermes（不缺/不多/不重），
-    # 否则直接转人工，绝不在非法 reviewers 下放行。复用 import_plan.reviewers_ok 同一
-    # 判定，避免两端逻辑漂移（O3.1 即两端各写一份 set 判等、都漏了去重而中招）。
-    # 防的是 STATUS.json 被手改 / 旧数据 / 计划绕过后的运行期兜底。
+    # 否则直接转人工，绝不在非法 reviewers 下放行。逻辑错（不重试），放在进入进行态之前，
+    # 不进 reviewing、不落任何产物。复用 import_plan.reviewers_ok 同一判定避免逻辑漂移。
     if not sm.reviewers_ok(reviewers):
         _halt_human(task, status, "reviewers_invalid",
                     f"reviewers 必须恰为 [codex, hermes]（不缺/不多/不重），实际 {reviewers}")
@@ -331,42 +409,46 @@ def _do_review(task: TaskRef, status: dict, routing, cfg: Config) -> bool:
         "hermes": ("hermes_review", "HERMES_REVIEW.md", agent_runner.run_hermes_review),
     }
 
+    status = _enter_progress(task, status, routing.state)  # need_review -> reviewing
     verdicts: dict[str, str] = {}
-    for who in reviewers:
-        spec = review_specs.get(who)
-        if spec is None:
-            _halt_human(task, status, "unknown_reviewer", f"未知 reviewer: {who}")
-            return True
-        action, filename, runner = spec
-        product = rdir / filename
-        _clean_files(product)
+    try:
+        for who in reviewers:
+            spec = review_specs.get(who)
+            if spec is None:  # reviewers_ok 已保证不可达，留作防御
+                _fallback_progress(task, status)
+                _halt_human(task, status, "unknown_reviewer", f"未知 reviewer: {who}")
+                return True
+            action, filename, runner = spec
+            product = rdir / filename
+            _clean_files(product)
 
-        prompt = build_prompt(action, task, status)
-        if who == "codex":
-            result = runner(prompt, cfg, project_path)
-        else:
-            result = runner(prompt, cfg, cwd=project_path)
-        _check_agent_result(task, status, result)  # 失败抛 RetryableFailure
+            prompt = build_prompt(action, task, status)
+            if who == "codex":
+                result = runner(prompt, cfg, project_path)
+            else:
+                result = runner(prompt, cfg, cwd=project_path)
+            _check_agent_result(task, status, result)  # 失败抛 RetryableFailure
 
-        _write_product(product, result.stdout)  # E8.5 调度器落盘
-        vr = parse_verdict(product)
-        if vr.error is not None:
-            # VERDICT 缺失/冲突/拼错：Agent 没按格式出，重跑一次往往就好，故可重试
-            raise RetryableFailure(vr.error, vr.detail)
-        verdicts[who] = vr.verdict
+            _write_product(product, result.stdout)  # E8.5 调度器落盘
+            vr = parse_verdict(product)
+            if vr.error is not None:
+                # VERDICT 缺失/冲突/拼错：Agent 没按格式出，重跑一次往往就好，故可重试
+                raise RetryableFailure(vr.error, vr.detail)
+            verdicts[who] = vr.verdict
+    except RetryableFailure:
+        _fallback_progress(task, status)  # reviewing -> need_review 重跑
+        raise
 
     # 记录本轮 verdict 留痕（供 SUMMARY / 控制台）
     history = list(status.get("review_history", []))
     history.append({"round": round_n, **verdicts})
 
     all_pass = all(v == "pass" for v in verdicts.values())
+    # reviewing -> review_done（清进行态元数据），再据 verdict 续推
+    status = _exit_progress(task, status, "review_done",
+                            review_round=round_n, review_history=history)
     if all_pass:
         log.info("[%s] 双审全 pass (round=%d) -> need_acceptance", task.task_key, round_n)
-        status = status_store.update_status(
-            task.status_path, review_round=round_n, review_history=history
-        )
-        _advance(task, status, "review_done")
-        status = task.read_status()
         _advance(task, status, "need_acceptance", requires_human=True,
                  next_action="await_human_acceptance")
     else:
@@ -374,11 +456,6 @@ def _do_review(task: TaskRef, status: dict, routing, cfg: Config) -> bool:
         fix_round = int(status.get("fix_round", 0)) + 1
         log.info("[%s] 双审有 reject %s (round=%d) -> need_fix(round=%d)",
                  task.task_key, rejects, round_n, fix_round)
-        status = status_store.update_status(
-            task.status_path, review_round=round_n, review_history=history
-        )
-        _advance(task, status, "review_done")
-        status = task.read_status()
         _advance(task, status, "need_fix", assignee="claude",
                  fix_round=fix_round, current_fix_round=fix_round,
                  next_action="fix_review_findings")
