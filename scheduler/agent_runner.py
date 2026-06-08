@@ -15,17 +15,35 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from scheduler.config import Config
+from scheduler.config import Config, ROOT_DIR
 from scheduler.logger import get_logger
 from scheduler import single_instance
+
+_HEARTBEAT_PATH = ROOT_DIR / "heartbeat.json"
+
+
+def _heartbeat_keepalive(done: threading.Event, interval: int = 20) -> None:
+    """Agent 执行期间旁路刷新心跳，防止前端误判调度器已死。"""
+    while not done.wait(interval):
+        try:
+            data = json.loads(_HEARTBEAT_PATH.read_text(encoding="utf-8"))
+            data["ts"] = datetime.now().isoformat(timespec="seconds")
+            tmp = _HEARTBEAT_PATH.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, _HEARTBEAT_PATH)
+        except Exception:
+            pass
 
 log = get_logger()
 
@@ -110,6 +128,12 @@ def _run(
     watchdog_done = threading.Event()  # communicate 返回后置位，通知看门狗撤退
     watchdog_killed = threading.Event()  # 看门狗确实动手强杀了 -> 按 timeout 语义归类
 
+    # 心跳保活：communicate 阻塞期间旁路刷新心跳，防前端误报调度器已死
+    hb_done = threading.Event()
+    hb = threading.Thread(target=_heartbeat_keepalive, args=(hb_done,),
+                          daemon=True, name=f"hb-keepalive-{proc.pid}")
+    hb.start()
+
     def _watchdog() -> None:
         deadline = timeout_sec + max(watchdog_grace_sec, 0)
         if watchdog_done.wait(deadline):
@@ -123,6 +147,10 @@ def _run(
     wd = threading.Thread(target=_watchdog, daemon=True, name=f"watchdog-{proc.pid}")
     wd.start()
 
+    # TODO: 长任务会阻塞 —— proc.communicate() 是同步阻塞调用，整个调度器主循环在此期间
+    # 无法处理其他任务（答疑、心跳之外的新任务调度）。后续改进方向：将 Agent 调用改为
+    # asyncio 子进程（asyncio.create_subprocess_exec + communicate()），让主循环可在
+    # 等待期间处理其他 tick 事件，彻底解决单任务长耗时饿死其余任务的问题。
     try:
         try:
             stdout, stderr = proc.communicate(input=stdin_input, timeout=timeout_sec)
@@ -136,6 +164,7 @@ def _run(
             return AgentResult(False, None, stdout, stderr, True, error="timeout")
         finally:
             watchdog_done.set()  # 通知看门狗撤退（communicate 已返回，无论正常还是超时）
+            hb_done.set()        # 心跳保活线程撤退
     finally:
         single_instance.unregister_child(proc.pid)  # D7：子进程已了结，出台账
 
